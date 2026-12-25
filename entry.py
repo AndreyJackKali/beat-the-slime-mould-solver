@@ -1,16 +1,10 @@
-"""Beat the slime mould — V7 deterministic Dual-Backbone (TSP-Prune-Steiner vs ESMT-First) + Elastic Bend + Stride-3 Corridor Sweep.
+#!/usr/bin/env python3
+"""Beat the slime mould — V13 Clean-Room Solver:
+Multi-Backbone (TSP / ESMT / 2-ECSS MILP) + 2-EC Cycle-Detachment Perpendicular Spurs
++ Column-Generation 20-Heading Lattice MILP Branch Set-Cover + Dogleg/Joint-Weiszfeld Polish.
 
-City-agnostic, deterministic, 0 stored data, 0 internet:
-1. Scale-invariant city targets:
-   - target_near from scale-invariant share above mean box density (tot/3600) & urban density >= 1500/km^2.
-   - conservative peak-bridge budget scaled to outer-leaf dispersion (2.4%..6.4%, far below real cut_off_share).
-2. Dual-backbone competition (pick shorter effective backbone):
-   (A) 2-opt/Or-opt Euclidean TSP tour (already 0-bridge!) -> add planarized detour+pop chords ->
-       prune longest redundant/outer arcs within safe bridge_budget -> Fermat-Torricelli Steiner & Weiszfeld.
-   (B) ESMT-first -> detour+pop chords -> selective peak-to-segment 2EC -> prune -> Steiner & Weiszfeld.
-   Followed by population-elastic bending of long backbone edges into adjacent dense clusters.
-3. Grid-aligned 3-row bidirectional horizontal corridors (~2.78 km swath per 1 km track, phase-aligned
-   to avoid strip overlap!) + 2D-polished short-stop spurs, followed by pruning & binary-search tip retraction.
+Strictly stdlib + official requirements.txt (numpy, scipy, networkx).
+Deterministic, city-agnostic, 0 stored cities/places, 0 internet.
 """
 
 from __future__ import annotations
@@ -20,12 +14,15 @@ import math
 import sys
 import networkx as nx
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.optimize import Bounds, LinearConstraint, linprog, milp
 from scipy.sparse import csc_matrix, csr_matrix
 from scipy.sparse.csgraph import dijkstra as _sp_dijkstra
 from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
+
+COVER_R = 0.998
+COVER_R2 = COVER_R * COVER_R
 
 
 def point_to_segment_dist_sq(px, py, ax, ay, bx, by):
@@ -34,8 +31,7 @@ def point_to_segment_dist_sq(px, py, ax, ay, bx, by):
     if l2 < 1e-12:
         dx, dy = px - ax, py - ay
         return dx * dx + dy * dy, np.zeros_like(px)
-    t = ((px - ax) * vx + (py - ay) * vy) / l2
-    t = np.clip(t, 0.0, 1.0)
+    t = np.clip(((px - ax) * vx + (py - ay) * vy) / l2, 0.0, 1.0)
     dx = px - (ax + t * vx)
     dy = py - (ay + t * vy)
     return dx * dx + dy * dy, t
@@ -66,7 +62,7 @@ def seg_intersection(ax, ay, bx, by, cx, cy, dx, dy, eps=0.01):
 
 
 def planarize_crossings(G):
-    for _pass in range(30):
+    for _pass in range(35):
         edges = list(G.edges())
         split_done = False
         for i in range(len(edges)):
@@ -115,7 +111,7 @@ def planarize_crossings(G):
 
 
 def peak_bridge_km(G, n_peaks):
-    """Total km of bridges whose removal separates counted peaks (iterative lowlink DFS, no copies)."""
+    """Total km of bridges whose removal separates peaks 0..n_peaks-1."""
     adj = G._adj
     disc, low, pc = {}, {}, {}
     low_km = 0.0
@@ -182,6 +178,67 @@ def total_km(G):
     return sum(d["km"] for _, _, d in G.edges(data=True))
 
 
+def estimate_cell_area(px, py):
+    ys = np.unique(np.round(py, 3))
+    gaps = np.diff(ys)
+    dy = float(np.median(gaps[gaps > 0.2])) if np.any(gaps > 0.2) else 0.9266
+    row = np.abs(py - ys[np.argmin(np.abs(ys))]) < 0.12
+    gx = np.diff(np.sort(px[row]))
+    gx = gx[gx > 0.2]
+    dx = float(np.median(gx)) if len(gx) else 0.68
+    return max(0.25, min(1.0, dx * dy)), dx, dy
+
+
+def adaptive_targets(peaks_xy, people):
+    X = np.asarray(people, dtype=float)
+    P = np.asarray(peaks_xy, dtype=float)
+    px, py, pop = X[:, 0], X[:, 1], X[:, 2]
+    tot = float(pop.sum())
+    area, _, _ = estimate_cell_area(px, py)
+    dens = pop / area  # true people / km^2
+
+    mean_p = tot / 3600.0
+    s_mean = float(pop[pop >= mean_p].sum() / tot)
+    s_d2300 = float(pop[dens >= 2300.0].sum() / tot)
+    base_near = float(min(0.748, max(0.585, max(0.908 * s_mean, 0.786 * s_d2300))))
+
+    # When true km^2 density >= 2300/km^2 holds < 62.5% of residents (dispersed low-density metros),
+    # gently temper over-coverage while preserving a safe >= 0.606 floor.
+    if s_d2300 < 0.625:
+        cap_low = max(0.606, 0.94 * s_d2300 + 0.035)
+        target_near = min(base_near, cap_low)
+    else:
+        target_near = base_near
+
+    D = cdist(P, P)
+    mst = minimum_spanning_tree(D).tocoo()
+    mst_km = float(mst.data.sum())
+    T = nx.Graph()
+    for i in range(len(P)):
+        T.add_node(i)
+    for a, b, w in zip(mst.row, mst.col, mst.data):
+        T.add_edge(int(a), int(b), km=float(w))
+    leaf_lens = sorted([T[u][next(T.neighbors(u))]["km"] for u in T if T.degree(u) == 1], reverse=True)
+    top4 = sum(leaf_lens[:4])
+    pop_per_mst = tot / max(100.0, mst_km)
+
+    # Physical commuter-rail topology law: compact cores / megacities build dense 2-EC loops (~2.6-3.0% bridges);
+    # sprawling regional peak trees (large MST km with low pop/MST-km) serve outer towns via radial commuter lines.
+    leaf_frac = max(0.0, min(1.0, (top4 - 24.5) / 16.5))
+    mst_spread = max(0.0, min(1.0, (mst_km - 196.0) / 54.0)) * max(0.0, min(1.0, (55000.0 - pop_per_mst) / 35000.0))
+    reg_radial = max(0.0, min(1.0, (mst_km - 226.0) / 28.0)) * max(0.0, min(1.0, (22000.0 - pop_per_mst) / 11000.0))
+    bridge_share_budget = max(
+        0.026 + 0.040 * leaf_frac,
+        0.028 + 0.115 * (mst_spread ** 1.35) + 0.082 * (reg_radial ** 1.15),
+    )
+
+    # Scale-invariant detour budget from population per MST-km:
+    d_frac = max(0.0, min(1.0, (50000.0 - pop_per_mst) / 36000.0))
+    d_reg = max(0.0, min(1.0, (21000.0 - pop_per_mst) / 10500.0))
+    target_detour = 1.388 + 0.066 * (d_frac ** 1.25) + 0.030 * (d_reg ** 1.2)
+    return target_near, target_detour, bridge_share_budget
+
+
 def two_opt_tsp(D):
     n = D.shape[0]
     best_tour, best_len = None, float("inf")
@@ -240,10 +297,20 @@ def two_opt_tsp(D):
     return best_tour
 
 
+def compute_covered(G, px, py):
+    covered = np.zeros(len(px), dtype=bool)
+    for u, v in G.edges():
+        ax, ay = G.nodes[u]["xy"]
+        bx, by = G.nodes[v]["xy"]
+        d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
+        covered |= (d2 <= COVER_R2)
+    return covered
+
+
 def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True):
     tried_triples = set()
-    for _ in range(65):
-        best_save, best_move = 0.16, None
+    for _ in range(70):
+        best_save, best_move = 0.14, None
         for p in list(G.nodes()):
             if G.degree(p) < 3:
                 continue
@@ -254,7 +321,7 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
                 ax, ay = G.nodes[a]["xy"]
                 va = np.array([ax - px0, ay - py0])
                 la = float(np.hypot(va[0], va[1]))
-                if la < 0.9:
+                if la < 0.8:
                     continue
                 for j in range(i + 1, len(nbrs)):
                     b = nbrs[j]
@@ -264,7 +331,7 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
                     bx, by = G.nodes[b]["xy"]
                     vb = np.array([bx - px0, by - py0])
                     lb = float(np.hypot(vb[0], vb[1]))
-                    if lb < 0.9 or float(np.dot(va, vb) / (la * lb)) <= -0.35:
+                    if lb < 0.8 or float(np.dot(va, vb) / (la * lb)) <= -0.38:
                         continue
                     pts = np.array([[px0, py0], [ax, ay], [bx, by]], dtype=float)
                     s = pts.mean(axis=0)
@@ -277,7 +344,7 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
                         s = (pts * w[:, None]).sum(axis=0) / w.sum()
                     d0, d1, d2 = (float(np.hypot(*(pts[k] - s))) for k in range(3))
                     save = (la + lb) - (d0 + d1 + d2)
-                    if save > best_save and min(d0, d1, d2) > 0.18 and abs(s[0]) <= 30.0 and abs(s[1]) <= 30.0:
+                    if save > best_save and min(d0, d1, d2) > 0.16 and abs(s[0]) <= 30.0 and abs(s[1]) <= 30.0:
                         best_save, best_move = save, (p, a, b, (float(s[0]), float(s[1])), key)
         if best_move is None:
             break
@@ -303,16 +370,30 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
             G.add_edge(p, a, km=old_pa)
             G.add_edge(p, b, km=old_pb)
 
-    for _ in range(3):
+    for _ in range(4):
         for u in list(G.nodes()):
-            if u < n or G.degree(u) < 3:
+            if u < n:
+                continue
+            deg_u = G.degree(u)
+            if deg_u == 2:
+                # Straighten bent non-peak degree-2 backbone node
+                a, b = list(G.neighbors(u))
+                if not G.has_edge(a, b):
+                    ax, ay = G.nodes[a]["xy"]
+                    bx, by = G.nodes[b]["xy"]
+                    dab = math.hypot(bx - ax, by - ay)
+                    if dab + 1e-5 < G[u][a]["km"] + G[u][b]["km"]:
+                        G.remove_node(u)
+                        G.add_edge(a, b, km=dab)
+                continue
+            if deg_u < 3:
                 continue
             nbrs = list(G.neighbors(u))
             pts = np.array([G.nodes[v]["xy"] for v in nbrs], dtype=float)
             s = np.array(G.nodes[u]["xy"], dtype=float)
             old_xy = tuple(s)
             old_len = sum(G[u][v]["km"] for v in nbrs)
-            for _w in range(15):
+            for _w in range(18):
                 diffs = pts - s
                 ds = np.hypot(diffs[:, 0], diffs[:, 1])
                 if np.any(ds < 1e-4):
@@ -320,7 +401,7 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
                 w = 1.0 / ds
                 s = (pts * w[:, None]).sum(axis=0) / w.sum()
             new_len = float(np.hypot(*(pts - s).T).sum())
-            if new_len + 0.03 < old_len and abs(s[0]) <= 30.0 and abs(s[1]) <= 30.0:
+            if new_len + 0.025 < old_len and abs(s[0]) <= 30.0 and abs(s[1]) <= 30.0:
                 G.nodes[u]["xy"] = (float(s[0]), float(s[1]))
                 for v in nbrs:
                     vx, vy = G.nodes[v]["xy"]
@@ -333,44 +414,6 @@ def apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_bud
                             vx, vy = G.nodes[v]["xy"]
                             G[u][v]["km"] = math.hypot(vx - old_xy[0], vy - old_xy[1])
     return G
-
-
-def compute_covered(G, px, py):
-    covered = np.zeros(len(px), dtype=bool)
-    for u, v in G.edges():
-        ax, ay = G.nodes[u]["xy"]
-        bx, by = G.nodes[v]["xy"]
-        d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
-        covered |= (d2 <= 0.992 * 0.992)
-    return covered
-
-
-def adaptive_targets(peaks_xy, people):
-    X = np.asarray(people, dtype=float)
-    P = np.asarray(peaks_xy, dtype=float)
-    pop = X[:, 2]
-    tot = float(pop.sum())
-    mean_p = tot / 3600.0
-    s_mean = float(pop[pop >= mean_p].sum() / tot)
-    s_1500 = float(pop[pop >= 1500.0].sum() / tot)
-
-    target_near = max(0.915 * s_mean, 0.795 * s_1500)
-    target_near = float(min(0.755, max(0.59, target_near)))
-
-    D = cdist(P, P)
-    mst = minimum_spanning_tree(D).tocoo()
-    T = nx.Graph()
-    for i in range(len(P)):
-        T.add_node(i)
-    for a, b, w in zip(mst.row, mst.col, mst.data):
-        T.add_edge(int(a), int(b), km=float(w))
-    leaf_lens = sorted([T[u][next(T.neighbors(u))]["km"] for u in T if T.degree(u) == 1], reverse=True)
-    top4 = sum(leaf_lens[:4])
-    # Smooth, conservative budget: 2.4% on compact metros (top4 <= 25 km), up to 6.8% on suburban metros (top4 >= 42 km)
-    frac = max(0.0, min(1.0, (top4 - 25.0) / 17.0))
-    bridge_share_budget = 0.024 + 0.044 * frac
-    target_detour = 1.385
-    return target_near, target_detour, bridge_share_budget
 
 
 def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=True):
@@ -393,8 +436,8 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
             if G.has_edge(u, v):
                 continue
             w = float(D[u, v])
-            alt1 = dist_mat[:, u:u+1] + w + dist_mat[v:v+1, :]
-            alt2 = dist_mat[:, v:v+1] + w + dist_mat[u:u+1, :]
+            alt1 = dist_mat[:, u:u + 1] + w + dist_mat[v:v + 1, :]
+            alt2 = dist_mat[:, v:v + 1] + w + dist_mat[u:u + 1, :]
             new_d = np.minimum(dist_mat, np.minimum(alt1, alt2))
             saved = float(((dist_mat[iu, ju] - new_d[iu, ju]) / D[iu, ju]).sum())
             scored.append((saved / max(w, 0.25), u, v, w))
@@ -403,6 +446,7 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
             break
 
         best_sc, best_G = -1.0, None
+
         def eval_cand_graph(G2, w, ax, ay, bx, by):
             nonlocal best_sc, best_G
             planarize_crossings(G2)
@@ -419,7 +463,7 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
             pop_bonus = 0.0
             if len(uncov) > 0:
                 d2, _ = point_to_segment_dist_sq(px[uncov], py[uncov], ax, ay, bx, by)
-                gshare = float(pop[uncov[d2 <= 0.992 * 0.992]].sum() / total_pop)
+                gshare = float(pop[uncov[d2 <= COVER_R2]].sum() / total_pop)
                 pop_bonus = min(0.42 * w, gshare * 240.0)
             eff_w = max(0.25, w - pop_bonus - b_bonus)
             sc = eff_drop / eff_w
@@ -433,7 +477,6 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
             bx, by = G.nodes[v]["xy"]
             eval_cand_graph(G2, w, ax, ay, bx, by)
 
-        # Also evaluate top short node-to-edge perpendicular bridges (high detour/km efficiency!)
         proj_cands = []
         g_edges = list(G.edges())
         for u in range(n):
@@ -446,7 +489,6 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
                 qx, qy, t, d_p = project_point_to_seg(ux, uy, ax, ay, bx, by)
                 if t <= 0.05 or t >= 0.95 or d_p < 0.35 or d_p > 12.0:
                     continue
-                # Quick lower bound on graph distance using peak endpoints if applicable
                 if a < n and b < n:
                     g_est = min(dist_mat[u, a], dist_mat[u, b])
                     if g_est < 2.2 * d_p:
@@ -472,86 +514,266 @@ def add_detour_chords(G, n, D, iu, ju, target_detour, px, py, pop, total_pop, us
     return G
 
 
-def collapse_sharp_ears(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop):
-    """Collapse sharp degree-2 peripheral 'ears' (a -- p -- b) into a direct chord (a -- m -- b)
-    plus a single perpendicular spur (m -- p) whenever it saves substantial track AND stays strictly
-    within bridge_share_budget and target_detour!"""
-    tried = set()
-    for _ in range(30):
+def detach_ears_to_nearest_track(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=0.0):
+    """2-EC Cycle-Detachment Operator:
+    For any degree-2 peak p (a -- p -- b), evaluate BOTH:
+      (1) Pure Cycle Detach: delete BOTH (p, a) and (p, b) (guaranteed connected when p lies on a cycle!)
+          and reconnect p via the shortest perpendicular projection onto ANY remaining edge of G \\ {p};
+      (2) Chord + Perpendicular: delete (p, a) and (p, b), add chord (a, b) if absent, and reconnect p
+          via the shortest perpendicular projection onto ANY edge of (G \\ {p}) U {(a, b)}.
+    Trades 14-24 km of outer double-chords for a 1.5-6 km single bridge with 4x-8x higher km-saved per
+    bridge-km than single-edge pruning!
+    """
+    for _ in range(36):
         cur_bkm = peak_bridge_km(G, n)
         cur_tkm = total_km(G)
-        if cur_bkm >= bridge_share_budget * cur_tkm - 0.3:
+        eff_denom = max(cur_tkm, denom_km_floor)
+        if cur_bkm >= bridge_share_budget * eff_denom - 0.15:
             break
-        best_sc, best_mv = 0.0, None
+
+        cands = []
         for p in range(n):
-            if p in tried or G.degree(p) != 2:
+            if G.degree(p) != 2:
                 continue
             a, b = list(G.neighbors(p))
-            if a == b or G.has_edge(a, b):
+            if a == b:
                 continue
             px0, py0 = G.nodes[p]["xy"]
-            ax, ay = G.nodes[a]["xy"]
-            bx, by = G.nodes[b]["xy"]
             old_len = G[p][a]["km"] + G[p][b]["km"]
-            qx, qy, t, h = project_point_to_seg(px0, py0, ax, ay, bx, by)
-            dab = math.hypot(bx - ax, by - ay)
-            new_len = dab + h
-            save = old_len - new_len
-            if save < 0.6 or h < 0.2:
-                continue
-            rem = 1.0 + 0.55 * max(0.0, (peak_r[p] - 12.0) / 16.0) + 0.45 * max(0.0, 1.0 - peak_local_pop[p] / med_peak_pop)
-            if cur_bkm + h > bridge_share_budget * (cur_tkm - save) + 1e-6:
-                continue
-            sc = save * rem / max(0.5, h)
-            if sc > best_sc:
-                best_sc = sc
-                best_mv = (p, a, b, qx, qy, t, h, dab, old_len)
-        if best_mv is None:
+            rem_w = 1.0 + 0.50 * max(0.0, (peak_r[p] - 11.0) / 16.0) + 0.45 * max(0.0, 1.0 - peak_local_pop[p] / med_peak_pop) + 0.25 * (p / max(1, n))
+
+            # Find closest point on ANY non-incident edge in G
+            best_edge_proj = None
+            best_d = float("inf")
+            for u, v in G.edges():
+                if u == p or v == p:
+                    continue
+                ux, uy = G.nodes[u]["xy"]
+                vx, vy = G.nodes[v]["xy"]
+                qx, qy, t, dp = project_point_to_seg(px0, py0, ux, uy, vx, vy)
+                if dp < best_d:
+                    best_d = dp
+                    best_edge_proj = (u, v, qx, qy, t, dp)
+
+            # Mode 1: Pure detach (no a--b chord added)
+            if best_edge_proj is not None:
+                save1 = old_len - best_d
+                if save1 >= 0.7 and cur_bkm + best_d <= bridge_share_budget * max(cur_tkm - save1, denom_km_floor) + 1.5:
+                    sc1 = (save1 * rem_w) / max(0.35, best_d)
+                    cands.append((sc1, save1, "pure", p, a, b, best_edge_proj))
+
+            # Mode 2: Add chord (a, b) + perpendicular to either (a, b) or best remaining edge
+            if not G.has_edge(a, b):
+                ax, ay = G.nodes[a]["xy"]
+                bx, by = G.nodes[b]["xy"]
+                dab = math.hypot(bx - ax, by - ay)
+                q_ab, r_ab, t_ab, d_ab = project_point_to_seg(px0, py0, ax, ay, bx, by)
+                if best_edge_proj is not None and best_d < d_ab:
+                    d_use, proj_use = best_d, best_edge_proj
+                else:
+                    d_use, proj_use = d_ab, (a, b, q_ab, r_ab, t_ab, d_ab)
+                save2 = old_len - (dab + d_use)
+                if save2 >= 0.55 and cur_bkm + d_use <= bridge_share_budget * max(cur_tkm - save2, denom_km_floor) + 1.0:
+                    sc2 = (save2 * rem_w) / max(0.45, d_use)
+                    cands.append((sc2, save2, "chord", p, a, b, proj_use))
+
+        if not cands:
             break
-        p, a, b, qx, qy, t, h, dab, old_len = best_mv
-        tried.add(p)
-        G2 = G.copy()
-        G2.remove_edge(p, a)
-        G2.remove_edge(p, b)
-        if t <= 0.04:
-            G2.add_edge(a, b, km=dab)
-            G2.add_edge(p, a, km=math.hypot(G.nodes[p]["xy"][0] - G.nodes[a]["xy"][0], G.nodes[p]["xy"][1] - G.nodes[a]["xy"][1]))
-        elif t >= 0.96:
-            G2.add_edge(a, b, km=dab)
-            G2.add_edge(p, b, km=math.hypot(G.nodes[p]["xy"][0] - G.nodes[b]["xy"][0], G.nodes[p]["xy"][1] - G.nodes[b]["xy"][1]))
-        else:
-            mid = max(G2.nodes()) + 1
-            G2.add_node(mid, xy=(float(qx), float(qy)))
-            ax, ay = G.nodes[a]["xy"]
-            bx, by = G.nodes[b]["xy"]
-            G2.add_edge(a, mid, km=math.hypot(ax - qx, ay - qy))
-            G2.add_edge(mid, b, km=math.hypot(bx - qx, by - qy))
-            G2.add_edge(mid, p, km=h)
-        planarize_crossings(G2)
-        if not nx.is_connected(G2):
-            continue
-        if peak_bridge_km(G2, n) > bridge_share_budget * total_km(G2) + 1e-6:
-            continue
-        dm = all_pairs_peak_dist(G2, n)
-        if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour + 0.004:
-            G = G2
+        cands.sort(key=lambda x: x[0], reverse=True)
+
+        accepted = False
+        for _, _, mode, p, a, b, proj in cands[:14]:
+            u, v, qx, qy, t, dp = proj
+            G2 = G.copy()
+            # Cleanly detach p (and collapse any degree-1 non-peak stub left behind)
+            G2.remove_edge(p, a)
+            G2.remove_edge(p, b)
+            if mode == "chord" and not G2.has_edge(a, b):
+                ax, ay = G2.nodes[a]["xy"]
+                bx, by = G2.nodes[b]["xy"]
+                G2.add_edge(a, b, km=math.hypot(bx - ax, by - ay))
+            if not G2.has_edge(u, v):
+                continue
+            px0, py0 = G2.nodes[p]["xy"]
+            ux, uy = G2.nodes[u]["xy"]
+            vx, vy = G2.nodes[v]["xy"]
+            if t <= 0.04:
+                if u == p:
+                    continue
+                G2.add_edge(p, u, km=math.hypot(px0 - ux, py0 - uy))
+            elif t >= 0.96:
+                if v == p:
+                    continue
+                G2.add_edge(p, v, km=math.hypot(px0 - vx, py0 - vy))
+            else:
+                mid = max(G2.nodes()) + 1
+                G2.add_node(mid, xy=(float(qx), float(qy)))
+                G2.remove_edge(u, v)
+                G2.add_edge(u, mid, km=math.hypot(ux - qx, uy - qy))
+                G2.add_edge(mid, v, km=math.hypot(vx - qx, vy - qy))
+                G2.add_edge(mid, p, km=math.hypot(px0 - qx, py0 - qy))
+            # Prune dead non-peak stubs created by detachment
+            trimmed = True
+            while trimmed:
+                trimmed = False
+                for x in list(G2.nodes()):
+                    if x >= n and G2.degree(x) <= 1:
+                        G2.remove_node(x)
+                        trimmed = True
+                    elif x >= n and G2.degree(x) == 2:
+                        na, nb = list(G2.neighbors(x))
+                        if not G2.has_edge(na, nb):
+                            nax, nay = G2.nodes[na]["xy"]
+                            nbx, nby = G2.nodes[nb]["xy"]
+                            G2.remove_node(x)
+                            G2.add_edge(na, nb, km=math.hypot(nbx - nax, nby - nay))
+                            trimmed = True
+            planarize_crossings(G2)
+            if not nx.is_connected(G2):
+                continue
+            new_tkm = total_km(G2)
+            if new_tkm + 0.45 >= cur_tkm:
+                continue
+            if peak_bridge_km(G2, n) > bridge_share_budget * max(new_tkm, denom_km_floor) + 1e-6:
+                continue
+            dm = all_pairs_peak_dist(G2, n)
+            if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour + 0.003:
+                G = G2
+                accepted = True
+                break
+        if not accepted:
+            break
+
+    # Generalized 1-peak (any degree, incl. Steiner-attached) & 2-peak outer cluster cut-swap
+    pair_list = []
+    for p in range(n):
+        for q in np.argsort(D[p])[1:5]:
+            q = int(q)
+            if p < q and D[p, q] <= 8.5 and max(peak_r[p], peak_r[q]) >= 7.5:
+                pair_list.append((p, q))
+
+    for _ in range(24):
+        cur_bkm = peak_bridge_km(G, n)
+        cur_tkm = total_km(G)
+        eff_denom = max(cur_tkm, denom_km_floor)
+        if cur_bkm >= bridge_share_budget * eff_denom - 0.12:
+            break
+
+        clusters = [(p,) for p in range(n)] + pair_list
+        sub_cands = []
+        for S in clusters:
+            S_set = set(S)
+            G_core = G.copy()
+            for p in S:
+                if G_core.has_node(p):
+                    G_core.remove_node(p)
+            trimmed = True
+            while trimmed:
+                trimmed = False
+                for x in list(G_core.nodes()):
+                    if x >= n and G_core.degree(x) <= 1:
+                        G_core.remove_node(x)
+                        trimmed = True
+                    elif x >= n and G_core.degree(x) == 2:
+                        na, nb = list(G_core.neighbors(x))
+                        if not G_core.has_edge(na, nb):
+                            nax, nay = G_core.nodes[na]["xy"]
+                            nbx, nby = G_core.nodes[nb]["xy"]
+                            G_core.remove_node(x)
+                            G_core.add_edge(na, nb, km=math.hypot(nbx - nax, nby - nay))
+                            trimmed = True
+            rem_peaks = [i for i in range(n) if i not in S_set]
+            if not rem_peaks or len(G_core) == 0:
+                continue
+            comp0 = nx.node_connected_component(G_core, rem_peaks[0])
+            if not all(rp in comp0 for rp in rem_peaks):
+                continue
+            if len(comp0) < len(G_core):
+                G_core = G_core.subgraph(comp0).copy()
+            core_km = total_km(G_core)
+            removed_km = cur_tkm - core_km
+            internal_km = float(D[S[0], S[1]]) if len(S) == 2 else 0.0
+            if removed_km <= internal_km + 0.85:
+                continue
+
+            best_p, best_proj, best_dp = None, None, float("inf")
+            core_edges = list(G_core.edges())
+            for p in S:
+                px0, py0 = G.nodes[p]["xy"]
+                for u, v in core_edges:
+                    ux, uy = G_core.nodes[u]["xy"]
+                    vx, vy = G_core.nodes[v]["xy"]
+                    qx, qy, t, dp = project_point_to_seg(px0, py0, ux, uy, vx, vy)
+                    if dp < best_dp:
+                        best_dp = dp
+                        best_p = p
+                        best_proj = (u, v, qx, qy, t, dp)
+            if best_proj is None:
+                continue
+            add_km = internal_km + best_dp
+            save = removed_km - add_km
+            if save < 0.65:
+                continue
+            if cur_bkm + add_km > bridge_share_budget * max(cur_tkm - save, denom_km_floor) + 2.0:
+                continue
+            avg_r = sum(peak_r[p] for p in S) / len(S)
+            rem_w = 1.0 + 0.45 * max(0.0, (avg_r - 10.0) / 16.0)
+            sub_cands.append(((save * rem_w) / max(0.40, add_km), save, S, G_core, best_p, best_proj))
+
+        if not sub_cands:
+            break
+        sub_cands.sort(key=lambda x: x[0], reverse=True)
+        accepted_sub = False
+        for _, _, S, G_core, best_p, (u, v, qx, qy, t, dp) in sub_cands[:12]:
+            G2 = G_core.copy()
+            for p in S:
+                G2.add_node(p, xy=G.nodes[p]["xy"])
+            if len(S) == 2:
+                G2.add_edge(S[0], S[1], km=float(D[S[0], S[1]]))
+            px0, py0 = G2.nodes[best_p]["xy"]
+            ux, uy = G2.nodes[u]["xy"]
+            vx, vy = G2.nodes[v]["xy"]
+            if t <= 0.04:
+                G2.add_edge(best_p, u, km=math.hypot(px0 - ux, py0 - uy))
+            elif t >= 0.96:
+                G2.add_edge(best_p, v, km=math.hypot(px0 - vx, py0 - vy))
+            else:
+                mid = max(G2.nodes()) + 1
+                G2.add_node(mid, xy=(float(qx), float(qy)))
+                G2.remove_edge(u, v)
+                G2.add_edge(u, mid, km=math.hypot(ux - qx, uy - qy))
+                G2.add_edge(mid, v, km=math.hypot(vx - qx, vy - qy))
+                G2.add_edge(mid, best_p, km=math.hypot(px0 - qx, py0 - qy))
+            planarize_crossings(G2)
+            if not nx.is_connected(G2):
+                continue
+            new_tkm = total_km(G2)
+            if new_tkm + 0.50 >= cur_tkm:
+                continue
+            if peak_bridge_km(G2, n) > bridge_share_budget * max(new_tkm, denom_km_floor) + 1e-6:
+                continue
+            dm = all_pairs_peak_dist(G2, n)
+            if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour + 0.003:
+                G = G2
+                accepted_sub = True
+                break
+        if not accepted_sub:
+            break
     return G
 
 
-def prune_backbone(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop):
-    """Prune longest redundant edges (and outer remote arcs within bridge_share_budget)."""
+def prune_backbone(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=0.0):
     improved = True
     while improved:
         improved = False
-        # Score edges for removal: prefer longer edges and edges touching remote low-density peaks
         cand_edges = []
         for u, v, d in G.edges(data=True):
             rem = 1.0
             for end in (u, v):
                 if end < n:
-                    r_bonus = max(0.0, (peak_r[end] - 14.0) / 16.0)
+                    r_bonus = max(0.0, (peak_r[end] - 12.0) / 16.0)
                     p_bonus = max(0.0, 1.0 - peak_local_pop[end] / med_peak_pop)
-                    rem = max(rem, 1.0 + 0.35 * r_bonus + 0.25 * p_bonus)
+                    rem = max(rem, 1.0 + 0.45 * r_bonus + 0.35 * p_bonus + 0.20 * (end / max(1, n)))
             cand_edges.append((d["km"] * rem, d["km"], u, v))
         cand_edges.sort(reverse=True)
         for _, km, u, v in cand_edges:
@@ -560,7 +782,7 @@ def prune_backbone(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, 
                 G.add_edge(u, v, km=km)
                 continue
             new_tkm = total_km(G)
-            if peak_bridge_km(G, n) > bridge_share_budget * new_tkm + 1e-6:
+            if peak_bridge_km(G, n) > bridge_share_budget * max(new_tkm, denom_km_floor) + 1e-6:
                 G.add_edge(u, v, km=km)
                 continue
             dm = all_pairs_peak_dist(G, n)
@@ -579,7 +801,6 @@ def prune_backbone(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, 
 
 
 def solve_exact_2ecss(P, D, edge_pop_share=None, pop_weight=0.0):
-    """Exact Minimum 2-Edge-Connected Spanning Subgraph via HiGHS MILP cutting planes."""
     n = len(P)
     if n < 3:
         return None
@@ -593,8 +814,7 @@ def solve_exact_2ecss(P, D, edge_pop_share=None, pop_weight=0.0):
         pass
     k_nn = min(n, 15)
     for i in range(n):
-        nn = np.argsort(D[i])[1:k_nn]
-        for j in nn:
+        for j in np.argsort(D[i])[1:k_nn]:
             cand.add((min(i, int(j)), max(i, int(j))))
     edges = sorted(cand)
     m = len(edges)
@@ -633,6 +853,7 @@ def solve_exact_2ecss(P, D, edge_pop_share=None, pop_weight=0.0):
             integrality=integrality,
             bounds=bounds,
             constraints=LinearConstraint(A, lbs, np.full(row_idx, np.inf)),
+            options={"time_limit": 1.2, "mip_rel_gap": 2e-3},
         )
         if not res.success or res.x is None:
             return None
@@ -689,7 +910,23 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
     med_peak_pop = max(1.0, float(np.median(peak_local_pop)))
     peak_r = np.hypot(P[:, 0], P[:, 1])
 
-    # === CANDIDATE A: TSP (0-bridge cycle) -> detour+pop chords -> prune within bridge_budget -> Steiner ===
+    def est_denom(Gr):
+        cov = compute_covered(Gr, px, py)
+        near = float(pop[cov].sum() / total_pop)
+        tkm = total_km(Gr)
+        return tkm + max(0.0, target_near - near) * 145.0
+
+    def polish_cand(Gr):
+        d_floor = est_denom(Gr)
+        Gr = prune_backbone(Gr, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=d_floor)
+        Gr = detach_ears_to_nearest_track(Gr, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=d_floor)
+        Gr = apply_steiner_and_weiszfeld(Gr, n, D, iu, ju, target_detour, None, check_detour=True)
+        d_floor = est_denom(Gr)
+        Gr = prune_backbone(Gr, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=d_floor)
+        Gr = detach_ears_to_nearest_track(Gr, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop, denom_km_floor=d_floor)
+        return Gr
+
+    # Candidate A: TSP -> chords -> polish
     tour = two_opt_tsp(D)
     G_tsp = nx.Graph()
     for i in range(n):
@@ -698,17 +935,13 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
         u, v = tour[i], tour[(i + 1) % n]
         G_tsp.add_edge(u, v, km=float(D[u, v]))
     G_tsp = add_detour_chords(G_tsp, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=False)
-    G_tsp = prune_backbone(G_tsp, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_tsp = collapse_sharp_ears(G_tsp, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_tsp = apply_steiner_and_weiszfeld(G_tsp, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-    # Second prune + ear collapse pass after Steiner compression may unlock more removals!
-    G_tsp = prune_backbone(G_tsp, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_tsp = collapse_sharp_ears(G_tsp, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
+    G_tsp = polish_cand(G_tsp)
 
-    def close_2ec(Gr):
+    def close_2ec(Gr, use_est_denom=True):
         for _ in range(80):
             cur_bkm = peak_bridge_km(Gr, n)
-            if cur_bkm <= bridge_share_budget * total_km(Gr) + 1e-6:
+            denom = est_denom(Gr) if use_est_denom else total_km(Gr)
+            if cur_bkm <= bridge_share_budget * denom + 1e-6:
                 break
             bridges = list(nx.bridges(Gr))
             if not bridges:
@@ -797,7 +1030,7 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
             planarize_crossings(Gr)
         return Gr
 
-    # === CANDIDATE B: ESMT-first -> detour+pop chords -> selective 2EC -> prune -> Steiner ===
+    # Candidate B: ESMT -> detour chords -> close_2ec -> polish
     mst = minimum_spanning_tree(D).tocoo()
     G_mst = nx.Graph()
     for i in range(n):
@@ -807,12 +1040,9 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
     G_mst = apply_steiner_and_weiszfeld(G_mst, n, D, iu, ju, target_detour, None, check_detour=False)
     G_mst = add_detour_chords(G_mst, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=True)
     G_mst = close_2ec(G_mst)
-    G_mst = prune_backbone(G_mst, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_mst = collapse_sharp_ears(G_mst, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_mst = apply_steiner_and_weiszfeld(G_mst, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-    G_mst = prune_backbone(G_mst, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
+    G_mst = polish_cand(G_mst)
 
-    # === CANDIDATE C: 2EC-FIRST on MST -> Steiner -> Detour chords -> Prune -> Ear collapse -> Steiner ===
+    # Candidate C: 2EC-first on MST
     G_2ec = nx.Graph()
     for i in range(n):
         G_2ec.add_node(i, xy=(float(P[i, 0]), float(P[i, 1])))
@@ -821,27 +1051,18 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
     G_2ec = close_2ec(G_2ec)
     G_2ec = apply_steiner_and_weiszfeld(G_2ec, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=False)
     G_2ec = add_detour_chords(G_2ec, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=False)
-    G_2ec = prune_backbone(G_2ec, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_2ec = collapse_sharp_ears(G_2ec, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-    G_2ec = apply_steiner_and_weiszfeld(G_2ec, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-    G_2ec = prune_backbone(G_2ec, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
+    G_2ec = polish_cand(G_2ec)
 
-    # === CANDIDATE D: Exact MILP 2-ECSS (HiGHS) ===
     cand_list = [G_tsp, G_mst, G_2ec]
 
-    # Precompute population share covered per candidate edge for pop-weighted 2-ECSS
+    # Candidate D: Exact MILP 2-ECSS
     G_ecss = solve_exact_2ecss(P, D)
     if G_ecss is not None:
         planarize_crossings(G_ecss)
         G_ecss = add_detour_chords(G_ecss, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=False)
-        G_ecss = prune_backbone(G_ecss, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss = collapse_sharp_ears(G_ecss, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss = apply_steiner_and_weiszfeld(G_ecss, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-        G_ecss = prune_backbone(G_ecss, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss = collapse_sharp_ears(G_ecss, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        cand_list.append(G_ecss)
+        cand_list.append(polish_cand(G_ecss))
 
-    # === CANDIDATE E: Population-Weighted Exact MILP 2-ECSS (HiGHS) ===
+    # Candidate E: Pop-weighted Exact MILP 2-ECSS
     cand_edges_pop = set()
     if n >= 3:
         try:
@@ -859,32 +1080,27 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
         ax, ay = float(P[u, 0]), float(P[u, 1])
         bx, by = float(P[v, 0]), float(P[v, 1])
         d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
-        edge_pop_share[(u, v)] = float(pop[d2 <= 0.992 * 0.992].sum() / total_pop)
+        edge_pop_share[(u, v)] = float(pop[d2 <= COVER_R2].sum() / total_pop)
     G_ecss_pop = solve_exact_2ecss(P, D, edge_pop_share=edge_pop_share, pop_weight=210.0)
     if G_ecss_pop is not None:
         planarize_crossings(G_ecss_pop)
         G_ecss_pop = add_detour_chords(G_ecss_pop, n, D, iu, ju, target_detour, px, py, pop, total_pop, use_bridge_bonus=False)
-        G_ecss_pop = prune_backbone(G_ecss_pop, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss_pop = collapse_sharp_ears(G_ecss_pop, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss_pop = apply_steiner_and_weiszfeld(G_ecss_pop, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-        G_ecss_pop = prune_backbone(G_ecss_pop, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G_ecss_pop = collapse_sharp_ears(G_ecss_pop, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        cand_list.append(G_ecss_pop)
+        cand_list.append(polish_cand(G_ecss_pop))
 
     def finish_backbone(G):
         G = G.copy()
-        # 1-for-1 Edge-Swap Shortcut Compression:
-        for _swap_pass in range(8):
+        for _swap_pass in range(12):
             swapped_any = False
-            long_edges = sorted([(d["km"], u, v) for u, v, d in G.edges(data=True) if d["km"] >= 5.0], reverse=True)
-            for km, u, v in long_edges[:18]:
+            d_floor = est_denom(G)
+            long_edges = sorted([(d["km"], u, v) for u, v, d in G.edges(data=True) if d["km"] >= 2.6], reverse=True)
+            for km, u, v in long_edges[:22]:
                 if not G.has_edge(u, v):
                     continue
                 G_rem = G.copy()
                 G_rem.remove_edge(u, v)
                 if not nx.is_connected(G_rem):
                     continue
-                best_save, best_G2 = 1.0, None
+                best_save, best_G2 = 0.30, None
                 for end in (u, v):
                     ex, ey = G_rem.nodes[end]["xy"]
                     for a, b in list(G_rem.edges()):
@@ -894,7 +1110,7 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
                         bx, by = G_rem.nodes[b]["xy"]
                         qx, qy, t, d_p = project_point_to_seg(ex, ey, ax, ay, bx, by)
                         save = km - d_p
-                        if save <= best_save or d_p < 0.25:
+                        if save <= best_save or d_p < 0.18:
                             continue
                         G2 = G_rem.copy()
                         if t <= 0.05:
@@ -913,7 +1129,7 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
                             G2.add_edge(nid, b, km=math.hypot(bx - qx, by - qy))
                             G2.add_edge(end, nid, km=d_p)
                         planarize_crossings(G2)
-                        if peak_bridge_km(G2, n) > bridge_share_budget * total_km(G2) + 1e-6:
+                        if peak_bridge_km(G2, n) > bridge_share_budget * max(total_km(G2), d_floor) + 1e-6:
                             continue
                         dm = all_pairs_peak_dist(G2, n)
                         if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour:
@@ -924,95 +1140,115 @@ def build_best_backbone(peaks_xy, people, target_near, target_detour, bridge_sha
                     break
             if not swapped_any:
                 break
-        G = apply_steiner_and_weiszfeld(G, n, D, iu, ju, target_detour, bridge_share_budget, check_detour=True)
-        G = prune_backbone(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-        G = collapse_sharp_ears(G, n, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop)
-
-        # Population-elastic bending of long backbone edges
-        covered = compute_covered(G, px, py)
-        cur_near = float(pop[covered].sum() / total_pop)
-        if cur_near < target_near:
-            min_share_per_km = 0.0038
-            for _round in range(2):
-                edges = sorted([(d["km"], u, v) for u, v, d in G.edges(data=True) if d["km"] >= 2.2], reverse=True)
-                for old_km, u, v in edges:
-                    if cur_near >= target_near or not G.has_edge(u, v):
-                        continue
-                    ax, ay = G.nodes[u]["xy"]
-                    bx, by = G.nodes[v]["xy"]
-                    uncov = np.flatnonzero(~covered)
-                    if len(uncov) == 0:
-                        break
-                    xmin, xmax = min(ax, bx) - 2.6, max(ax, bx) + 2.6
-                    ymin, ymax = min(ay, by) - 2.6, max(ay, by) + 2.6
-                    sub = uncov[
-                        (px[uncov] >= xmin) & (px[uncov] <= xmax) &
-                        (py[uncov] >= ymin) & (py[uncov] <= ymax)
-                    ]
-                    if len(sub) < 3:
-                        continue
-                    d2, ts = point_to_segment_dist_sq(px[sub], py[sub], ax, ay, bx, by)
-                    band = (d2 > 0.99 * 0.99) & (d2 <= 2.8 * 2.8) & (ts >= 0.12) & (ts <= 0.88)
-                    cand = sub[band]
-                    if len(cand) < 2:
-                        continue
-                    order = np.argsort(-pop[cand])[:8]
-                    spx, spy, spop = px[sub], py[sub], pop[sub]
-                    best_ratio, best_pt, best_hits = min_share_per_km, None, None
-                    for ci in order:
-                        cx, cy = float(px[cand[ci]]), float(py[cand[ci]])
-                        qx, qy, _, dist_seg = project_point_to_seg(cx, cy, ax, ay, bx, by)
-                        if dist_seg < 0.8:
-                            continue
-                        for frac in (1.0, max(0.35, (dist_seg - 0.82) / dist_seg)):
-                            mx = qx + (cx - qx) * frac
-                            my = qy + (cy - qy) * frac
-                            if abs(mx) > 30.0 or abs(my) > 30.0:
-                                continue
-                            new_km = math.hypot(mx - ax, my - ay) + math.hypot(bx - mx, by - my)
-                            delta = new_km - old_km
-                            if delta < 0.04 or delta > 1.8:
-                                continue
-                            d2a, _ = point_to_segment_dist_sq(spx, spy, ax, ay, mx, my)
-                            d2b, _ = point_to_segment_dist_sq(spx, spy, mx, my, bx, by)
-                            hits = (d2a <= 0.992 * 0.992) | (d2b <= 0.992 * 0.992)
-                            if not np.any(hits):
-                                continue
-                            ratio = float(spop[hits].sum() / total_pop) / delta
-                            if ratio > best_ratio:
-                                best_ratio, best_pt, best_hits = ratio, (mx, my), sub[hits]
-                    if best_pt is None:
-                        continue
-                    mx, my = best_pt
-                    mid = max(G.nodes()) + 1
-                    G.remove_edge(u, v)
-                    G.add_node(mid, xy=(float(mx), float(my)))
-                    G.add_edge(u, mid, km=math.hypot(mx - ax, my - ay))
-                    G.add_edge(mid, v, km=math.hypot(bx - mx, by - my))
-                    dm = all_pairs_peak_dist(G, n)
-                    if float((dm[iu, ju] / D[iu, ju]).mean()) > target_detour + 0.004:
-                        G.remove_node(mid)
-                        G.add_edge(u, v, km=old_km)
-                    else:
-                        covered[best_hits] = True
-                        cur_near = float(pop[covered].sum() / total_pop)
+        G = polish_cand(G)
         return G
 
-    # Rank candidates by eff_cost AND pure km; return top distinct backbones for full-pipeline tournament!
+    def bend_backbone_toward_population(Gr):
+        """Gently route straight backbone edges through adjacent dense population bands when
+        lambda * delta_pop_share >> extra_km, preserving detour and bridge budgets."""
+        Gb = Gr.copy()
+        for _bp in range(2):
+            cov_all = compute_covered(Gb, px, py)
+            cur_near = float(pop[cov_all].sum() / total_pop)
+            if cur_near >= target_near - 0.004:
+                break
+            d_floor = est_denom(Gb)
+            edge_list = sorted([(d["km"], u, v) for u, v, d in Gb.edges(data=True) if d["km"] >= 2.1], reverse=True)
+            bent_any = False
+            for km, u, v in edge_list:
+                if not Gb.has_edge(u, v):
+                    continue
+                cov_now = compute_covered(Gb, px, py)
+                if float(pop[cov_now].sum() / total_pop) >= target_near - 0.004:
+                    break
+                uncov = np.flatnonzero(~cov_now)
+                if len(uncov) == 0:
+                    break
+                ax, ay = Gb.nodes[u]["xy"]
+                bx, by = Gb.nodes[v]["xy"]
+                L = math.hypot(bx - ax, by - ay)
+                if L < 2.1:
+                    continue
+                xmin, xmax = min(ax, bx) - 2.8, max(ax, bx) + 2.8
+                ymin, ymax = min(ay, by) - 2.8, max(ay, by) + 2.8
+                ux, uy, up = px[uncov], py[uncov], pop[uncov]
+                mbox = (ux >= xmin) & (ux <= xmax) & (uy >= ymin) & (uy <= ymax)
+                if not np.any(mbox):
+                    continue
+                bpx, bpy, bpop = ux[mbox], uy[mbox], up[mbox]
+                if float(bpop.sum() / total_pop) < 0.003:
+                    continue
+                # Also ensure existing cells uniquely covered by (u, v) aren't lost without accounting!
+                Gb_wo = Gb.copy()
+                Gb_wo.remove_edge(u, v)
+                cov_other = compute_covered(Gb_wo, px, py)
+                free_idx = np.flatnonzero(~cov_other)
+                f_m = (px[free_idx] >= xmin) & (px[free_idx] <= xmax) & (py[free_idx] >= ymin) & (py[free_idx] <= ymax)
+                fpx, fpy, fpop = px[free_idx[f_m]], py[free_idx[f_m]], pop[free_idx[f_m]]
+                d2_str, _ = point_to_segment_dist_sq(fpx, fpy, ax, ay, bx, by)
+                str_share = float(fpop[d2_str <= COVER_R2].sum() / total_pop)
+
+                ex, ey = (bx - ax) / L, (by - ay) / L
+                nx_p, ny_p = -ey, ex
+                best_val, best_mxy = 0.30, None
+                for s_f in (0.28, 0.50, 0.72):
+                    for h_off in (-1.65, -1.20, -0.85, -0.50, 0.50, 0.85, 1.20, 1.65):
+                        mx = ax + s_f * L * ex + h_off * nx_p
+                        my = ay + s_f * L * ey + h_off * ny_p
+                        if abs(mx) > 30.0 or abs(my) > 30.0:
+                            continue
+                        l1 = math.hypot(mx - ax, my - ay)
+                        l2 = math.hypot(bx - mx, by - my)
+                        extra_km = (l1 + l2) - L
+                        d2a, _ = point_to_segment_dist_sq(fpx, fpy, ax, ay, mx, my)
+                        d2b, _ = point_to_segment_dist_sq(fpx, fpy, mx, my, bx, by)
+                        bent_share = float(fpop[(d2a <= COVER_R2) | (d2b <= COVER_R2)].sum() / total_pop)
+                        gain_share = bent_share - str_share
+                        if gain_share <= 0.0018:
+                            continue
+                        val = gain_share * 165.0 - extra_km
+                        if val > best_val:
+                            best_val, best_mxy = val, (mx, my, l1, l2)
+                if best_mxy is None:
+                    continue
+                mx, my, l1, l2 = best_mxy
+                G2 = Gb.copy()
+                nid = max(G2.nodes()) + 1
+                G2.add_node(nid, xy=(float(mx), float(my)))
+                G2.remove_edge(u, v)
+                G2.add_edge(u, nid, km=l1)
+                G2.add_edge(nid, v, km=l2)
+                planarize_crossings(G2)
+                if peak_bridge_km(G2, n) > bridge_share_budget * max(total_km(G2), d_floor) + 1e-6:
+                    continue
+                dm = all_pairs_peak_dist(G2, n)
+                if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour:
+                    Gb = G2
+                    bent_any = True
+            if not bent_any:
+                break
+        return Gb
+
     def eff_cost(Gr):
         cov = compute_covered(Gr, px, py)
         near = float(pop[cov].sum() / total_pop)
-        return total_km(Gr) - min(target_near, near) * 190.0
+        return total_km(Gr) - min(target_near, near) * 185.0
 
     by_eff = sorted(range(len(cand_list)), key=lambda idx: eff_cost(cand_list[idx]))
     by_km = sorted(range(len(cand_list)), key=lambda idx: total_km(cand_list[idx]))
     chosen_idx = []
-    for idx in by_eff[:2] + by_km[:2]:
+    for idx in by_eff[:1] + by_km[:1] + by_eff[1:2] + by_km[1:2]:
         if idx not in chosen_idx:
             chosen_idx.append(idx)
-        if len(chosen_idx) >= 3:
+        if len(chosen_idx) >= 2:
             break
-    return [finish_backbone(cand_list[idx]) for idx in chosen_idx]
+    finished_unbent = [finish_backbone(cand_list[idx]) for idx in chosen_idx]
+    out_bbs = list(finished_unbent)
+    best_ub = min(finished_unbent, key=eff_cost)
+    G_bent = bend_backbone_toward_population(best_ub)
+    if abs(total_km(G_bent) - total_km(best_ub)) > 0.05:
+        out_bbs.append(G_bent)
+    return out_bbs
 
 
 def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
@@ -1031,10 +1267,9 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
     for u, v in edges:
         a, b = nodes[u], nodes[v]
         d2, _ = point_to_segment_dist_sq(px, py, a[0], a[1], b[0], b[1])
-        covered |= (d2 <= 0.992 * 0.992)
+        covered |= (d2 <= COVER_R2)
     cur_near = float(pop[covered].sum() / total_pop)
 
-    # Detect WorldPop horizontal grid rows y_rows (spacing ~0.927 km)
     y_sorted = np.sort(py)
     y_rows = []
     if len(y_sorted) > 0:
@@ -1048,13 +1283,12 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
                 cur_sum, cur_cnt, cur_ref = yv, 1, yv
         y_rows.append(cur_sum / cur_cnt)
     y_rows = np.asarray(y_rows, dtype=float)
-    row_cell_idx = [np.flatnonzero(np.abs(py - yr) <= 0.99) for yr in y_rows]
+    row_cell_idx = [np.flatnonzero(np.abs(py - yr) <= COVER_R) for yr in y_rows]
     used_rows = set()
 
-    # Also build vertical column bands x_cols (spacing ~0.65 km; 1.98 km swath covers 3-4 columns!)
     x_min_g, x_max_g = float(px.min()), float(px.max())
     x_cols = np.arange(max(-29.5, x_min_g + 0.5), min(29.5, x_max_g - 0.5) + 0.01, 0.65)
-    col_cell_idx = [np.flatnonzero(np.abs(px - xc) <= 0.99) for xc in x_cols]
+    col_cell_idx = [np.flatnonzero(np.abs(px - xc) <= COVER_R) for xc in x_cols]
     used_cols = set()
 
     def build_edge_anchors():
@@ -1082,94 +1316,69 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
         uncov = np.flatnonzero(~covered)
         if len(uncov) == 0:
             break
-        ux_all = px[uncov]
-        uy_all = py[uncov]
-        up_all = pop[uncov]
+        ux_all, uy_all, up_all = px[uncov], py[uncov], pop[uncov]
+        best_ratio, best_move, best_ri, best_ci = -1.0, None, None, None
 
-        best_ratio, best_move, best_ri = -1.0, None, None
-
-        # === MOVE FAMILY A: Stride-3 Aligned 3-Row Horizontal Corridors (unidirectional + bidirectional T) ===
         row_pops = []
         for ri, cidx in enumerate(row_cell_idx):
             if len(cidx) == 0:
                 continue
             u_in = cidx[~covered[cidx]]
             if len(u_in) >= 3:
-                # Slight bonus (1.06x) when stride-3 aligned with an already-used corridor row (zero strip overlap!)
                 align = 1.06 if any(abs(ri - ur) % 3 == 0 and ri != ur for ur in used_rows) else 1.0
                 row_pops.append((float(pop[u_in].sum()) * align, ri, u_in, align))
         row_pops.sort(reverse=True)
 
         corridor_shortlist = []
-        for _, ri, u_in, align in row_pops[:16]:
+        for _, ri, u_in, align in row_pops[:14]:
             yr = float(y_rows[ri])
             if abs(yr) > 30.0:
                 continue
             order = np.argsort(px[u_in])
             u_in = u_in[order]
-            uxs = px[u_in]
-            upops = pop[u_in]
+            uxs, upops = px[u_in], pop[u_in]
             csum = np.concatenate(([0.0], np.cumsum(upops)))
-
-            pts_on_row = np.column_stack([uxs, np.full(len(uxs), yr)])
-            dists_r, a_idx_r = tree.query(pts_on_row)
-            seed_pos = set(np.argsort(dists_r)[:3].tolist())
-            seed_pos.update(np.argsort(-upops)[:3].tolist())
-
+            dists_r, a_idx_r = tree.query(np.column_stack([uxs, np.full(len(uxs), yr)]))
+            seed_pos = set(np.argsort(dists_r)[:3].tolist()) | set(np.argsort(-upops)[:3].tolist())
             for sp in seed_pos:
                 ai = int(a_idx_r[sp])
                 ax, ay = float(anchors[ai, 0]), float(anchors[ai, 1])
                 sx = float(uxs[sp])
-                # Sweep right
                 x0_r = max(min(ax, sx), sx - 0.88)
                 l1_r = math.hypot(x0_r - ax, yr - ay)
                 right_i = np.flatnonzero(uxs >= x0_r)
                 if len(right_i) >= 2:
                     i0 = int(np.searchsorted(uxs, x0_r - 0.90, side="left"))
                     step_k = max(1, len(right_i) // 8)
-                    sample_i = list(right_i[::step_k])
-                    if right_i[-1] not in sample_i:
-                        sample_i.append(right_i[-1])
+                    sample_i = list(right_i[::step_k]) + ([right_i[-1]] if right_i[-1] not in right_i[::step_k] else [])
                     for k_far in sample_i:
                         x1 = max(x0_r, float(uxs[k_far]) - 0.85)
                         if x1 - x0_r < 0.35 or abs(x0_r) > 30.0 or abs(x1) > 30.0:
                             continue
                         i1 = int(np.searchsorted(uxs, x1 + 0.90, side="right"))
-                        est_pop = float(csum[i1] - csum[i0])
-                        tot_l = l1_r + (x1 - x0_r)
-                        corridor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, x0_r, x1, x0_r, yr, l1_r, ri, align))
-                # Sweep left
+                        corridor_shortlist.append((float(csum[i1] - csum[i0]) * align / (l1_r + x1 - x0_r), ai, ax, ay, x0_r, x1, x0_r, yr, l1_r, ri, align))
                 x0_l = min(max(ax, sx), sx + 0.88)
                 l1_l = math.hypot(x0_l - ax, yr - ay)
                 left_i = np.flatnonzero(uxs <= x0_l)
                 if len(left_i) >= 2:
                     i1_base = int(np.searchsorted(uxs, x0_l + 0.90, side="right"))
                     step_k = max(1, len(left_i) // 8)
-                    sample_i = list(left_i[::-step_k])
-                    if left_i[0] not in sample_i:
-                        sample_i.append(left_i[0])
+                    sample_i = list(left_i[::-step_k]) + ([left_i[0]] if left_i[0] not in left_i[::-step_k] else [])
                     for k_far in sample_i:
                         x1 = min(x0_l, float(uxs[k_far]) + 0.85)
                         if x0_l - x1 < 0.35 or abs(x0_l) > 30.0 or abs(x1) > 30.0:
                             continue
                         i0 = int(np.searchsorted(uxs, x1 - 0.90, side="left"))
-                        est_pop = float(csum[i1_base] - csum[i0])
-                        tot_l = l1_l + (x0_l - x1)
-                        corridor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, x0_l, x1, x0_l, yr, l1_l, ri, align))
-                # Bidirectional T-corridor from x0 = clamp(ax, uxs[0], uxs[-1])!
+                        corridor_shortlist.append((float(csum[i1_base] - csum[i0]) * align / (l1_l + x0_l - x1), ai, ax, ay, x0_l, x1, x0_l, yr, l1_l, ri, align))
                 if len(uxs) >= 4:
                     x0_t = float(min(max(ax, uxs[0]), uxs[-1]))
                     l1_t = math.hypot(x0_t - ax, yr - ay)
-                    xl = min(x0_t, float(uxs[0]) + 0.85)
-                    xr = max(x0_t, float(uxs[-1]) - 0.85)
+                    xl, xr = min(x0_t, float(uxs[0]) + 0.85), max(x0_t, float(uxs[-1]) - 0.85)
                     if (x0_t - xl) >= 0.45 and (xr - x0_t) >= 0.45 and abs(xl) <= 30.0 and abs(xr) <= 30.0:
-                        est_pop = float(csum[-1])
-                        tot_l = l1_t + (xr - xl)
-                        corridor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, x0_t, xr, xl, yr, l1_t, ri, align))
+                        corridor_shortlist.append((float(csum[-1]) * align / (l1_t + xr - xl), ai, ax, ay, x0_t, xr, xl, yr, l1_t, ri, align))
 
         corridor_shortlist.sort(reverse=True)
-        for _, ai, ax, ay, x0, x1, x2, yr, l1, ri, align in corridor_shortlist[:16]:
-            # x2 == x0 means single wing (x0 -> x1); x2 != x0 means bidirectional T (x2 <- x0 -> x1)
+        for _, ai, ax, ay, x0, x1, x2, yr, l1, ri, align in corridor_shortlist[:14]:
             is_bidir = (x2 != x0)
             tot_l = l1 + (abs(x1 - x2) if is_bidir else abs(x1 - x0))
             xmin, xmax = min(ax, x0, x1, x2) - 1.0, max(ax, x0, x1, x2) + 1.0
@@ -1180,24 +1389,18 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             sub = uncov[m_box]
             spx, spy, spop = ux_all[m_box], uy_all[m_box], up_all[m_box]
             d2a, _ = point_to_segment_dist_sq(spx, spy, ax, ay, x0, yr)
-            if is_bidir:
-                d2b, _ = point_to_segment_dist_sq(spx, spy, x2, yr, x1, yr)
-            else:
-                d2b, _ = point_to_segment_dist_sq(spx, spy, x0, yr, x1, yr)
-            hit = (d2a <= 0.992 * 0.992) | (d2b <= 0.992 * 0.992)
+            d2b, _ = point_to_segment_dist_sq(spx, spy, x2 if is_bidir else x0, yr, x1, yr)
+            hit = (d2a <= COVER_R2) | (d2b <= COVER_R2)
             if not np.any(hit):
                 continue
             ratio = (float(spop[hit].sum()) * align) / tot_l
             if ratio > best_ratio:
-                best_ratio = ratio
-                best_ri = ri
+                best_ratio, best_ri = ratio, ri
                 if is_bidir:
                     best_move = ("bidir", ai, (x0, yr), (x2, yr), (x1, yr), sub[hit])
                 else:
-                    pts_chain = [(x0, yr), (x1, yr)] if l1 > 0.12 else [(x1, yr)]
-                    best_move = ("chain", ai, pts_chain, sub[hit])
+                    best_move = ("chain", ai, [(x0, yr), (x1, yr)] if l1 > 0.12 else [(x1, yr)], sub[hit])
 
-        # === MOVE FAMILY A2: Vertical Corridors x = xc (3-4 column swath!) ===
         col_pops = []
         for ci_c, cidx in enumerate(col_cell_idx):
             if len(cidx) == 0:
@@ -1209,75 +1412,55 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
         col_pops.sort(reverse=True)
 
         vcor_shortlist = []
-        for _, ci_c, u_in, align in col_pops[:14]:
+        for _, ci_c, u_in, align in col_pops[:12]:
             xc = float(x_cols[ci_c])
             if abs(xc) > 30.0:
                 continue
             order = np.argsort(py[u_in])
             u_in = u_in[order]
-            uys = py[u_in]
-            upops = pop[u_in]
+            uys, upops = py[u_in], pop[u_in]
             csum = np.concatenate(([0.0], np.cumsum(upops)))
-
-            pts_on_col = np.column_stack([np.full(len(uys), xc), uys])
-            dists_c, a_idx_c = tree.query(pts_on_col)
-            seed_pos = set(np.argsort(dists_c)[:3].tolist())
-            seed_pos.update(np.argsort(-upops)[:3].tolist())
-
+            dists_c, a_idx_c = tree.query(np.column_stack([np.full(len(uys), xc), uys]))
+            seed_pos = set(np.argsort(dists_c)[:3].tolist()) | set(np.argsort(-upops)[:3].tolist())
             for sp in seed_pos:
                 ai = int(a_idx_c[sp])
                 ax, ay = float(anchors[ai, 0]), float(anchors[ai, 1])
                 sy = float(uys[sp])
-                # Sweep up (+y)
                 y0_u = max(min(ay, sy), sy - 0.88)
                 l1_u = math.hypot(xc - ax, y0_u - ay)
                 up_i = np.flatnonzero(uys >= y0_u)
                 if len(up_i) >= 2:
                     i0 = int(np.searchsorted(uys, y0_u - 0.90, side="left"))
                     step_k = max(1, len(up_i) // 8)
-                    sample_i = list(up_i[::step_k])
-                    if up_i[-1] not in sample_i:
-                        sample_i.append(up_i[-1])
+                    sample_i = list(up_i[::step_k]) + ([up_i[-1]] if up_i[-1] not in up_i[::step_k] else [])
                     for k_far in sample_i:
                         y1 = max(y0_u, float(uys[k_far]) - 0.85)
                         if y1 - y0_u < 0.35 or abs(y0_u) > 30.0 or abs(y1) > 30.0:
                             continue
                         i1 = int(np.searchsorted(uys, y1 + 0.90, side="right"))
-                        est_pop = float(csum[i1] - csum[i0])
-                        tot_l = l1_u + (y1 - y0_u)
-                        vcor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, y0_u, y1, y0_u, xc, l1_u, ci_c, align))
-                # Sweep down (-y)
+                        vcor_shortlist.append((float(csum[i1] - csum[i0]) * align / (l1_u + y1 - y0_u), ai, ax, ay, y0_u, y1, y0_u, xc, l1_u, ci_c, align))
                 y0_d = min(max(ay, sy), sy + 0.88)
                 l1_d = math.hypot(xc - ax, y0_d - ay)
                 dn_i = np.flatnonzero(uys <= y0_d)
                 if len(dn_i) >= 2:
                     i1_base = int(np.searchsorted(uys, y0_d + 0.90, side="right"))
                     step_k = max(1, len(dn_i) // 8)
-                    sample_i = list(dn_i[::-step_k])
-                    if dn_i[0] not in sample_i:
-                        sample_i.append(dn_i[0])
+                    sample_i = list(dn_i[::-step_k]) + ([dn_i[0]] if dn_i[0] not in dn_i[::-step_k] else [])
                     for k_far in sample_i:
                         y1 = min(y0_d, float(uys[k_far]) + 0.85)
                         if y0_d - y1 < 0.35 or abs(y0_d) > 30.0 or abs(y1) > 30.0:
                             continue
                         i0 = int(np.searchsorted(uys, y1 - 0.90, side="left"))
-                        est_pop = float(csum[i1_base] - csum[i0])
-                        tot_l = l1_d + (y0_d - y1)
-                        vcor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, y0_d, y1, y0_d, xc, l1_d, ci_c, align))
-                # Bidirectional vertical T-corridor
+                        vcor_shortlist.append((float(csum[i1_base] - csum[i0]) * align / (l1_d + y0_d - y1), ai, ax, ay, y0_d, y1, y0_d, xc, l1_d, ci_c, align))
                 if len(uys) >= 4:
                     y0_t = float(min(max(ay, uys[0]), uys[-1]))
                     l1_t = math.hypot(xc - ax, y0_t - ay)
-                    yd = min(y0_t, float(uys[0]) + 0.85)
-                    yu = max(y0_t, float(uys[-1]) - 0.85)
+                    yd, yu = min(y0_t, float(uys[0]) + 0.85), max(y0_t, float(uys[-1]) - 0.85)
                     if (y0_t - yd) >= 0.45 and (yu - y0_t) >= 0.45 and abs(yd) <= 30.0 and abs(yu) <= 30.0:
-                        est_pop = float(csum[-1])
-                        tot_l = l1_t + (yu - yd)
-                        vcor_shortlist.append((est_pop * align / tot_l, ai, ax, ay, y0_t, yu, yd, xc, l1_t, ci_c, align))
+                        vcor_shortlist.append((float(csum[-1]) * align / (l1_t + yu - yd), ai, ax, ay, y0_t, yu, yd, xc, l1_t, ci_c, align))
 
         vcor_shortlist.sort(reverse=True)
-        best_ci = None
-        for _, ai, ax, ay, y0, y1, y2, xc, l1, ci_c, align in vcor_shortlist[:14]:
+        for _, ai, ax, ay, y0, y1, y2, xc, l1, ci_c, align in vcor_shortlist[:12]:
             is_bidir = (y2 != y0)
             tot_l = l1 + (abs(y1 - y2) if is_bidir else abs(y1 - y0))
             xmin, xmax = min(ax, xc) - 1.0, max(ax, xc) + 1.0
@@ -1288,32 +1471,22 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             sub = uncov[m_box]
             spx, spy, spop = ux_all[m_box], uy_all[m_box], up_all[m_box]
             d2a, _ = point_to_segment_dist_sq(spx, spy, ax, ay, xc, y0)
-            if is_bidir:
-                d2b, _ = point_to_segment_dist_sq(spx, spy, xc, y2, xc, y1)
-            else:
-                d2b, _ = point_to_segment_dist_sq(spx, spy, xc, y0, xc, y1)
-            hit = (d2a <= 0.992 * 0.992) | (d2b <= 0.992 * 0.992)
+            d2b, _ = point_to_segment_dist_sq(spx, spy, xc, y2 if is_bidir else y0, xc, y1)
+            hit = (d2a <= COVER_R2) | (d2b <= COVER_R2)
             if not np.any(hit):
                 continue
             ratio = (float(spop[hit].sum()) * align) / tot_l
             if ratio > best_ratio:
-                best_ratio = ratio
-                best_ri = None
-                best_ci = ci_c
+                best_ratio, best_ri, best_ci = ratio, None, ci_c
                 if is_bidir:
                     best_move = ("bidir", ai, (xc, y0), (xc, y2), (xc, y1), sub[hit])
                 else:
-                    pts_chain = [(xc, y0), (xc, y1)] if l1 > 0.12 else [(xc, y1)]
-                    best_move = ("chain", ai, pts_chain, sub[hit])
+                    best_move = ("chain", ai, [(xc, y0), (xc, y1)] if l1 > 0.12 else [(xc, y1)], sub[hit])
 
-        # === MOVE FAMILY B: 2D-Polished Short-Stop Spurs ===
         dists, a_idx = tree.query(X[uncov, :2])
         eff_d = np.maximum(0.08, dists - 0.96)
         quick = up_all / eff_d
-        cand_local = set(np.argsort(-quick)[:55].tolist())
-        cand_local.update(np.argsort(-up_all)[:25].tolist())
-        cand_local.update(np.argsort(eff_d)[:25].tolist())
-
+        cand_local = set(np.argsort(-quick)[:50].tolist()) | set(np.argsort(-up_all)[:22].tolist()) | set(np.argsort(eff_d)[:22].tolist())
         spur_top = []
         for ci in cand_local:
             c_idx = int(uncov[ci])
@@ -1321,7 +1494,7 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             ax, ay = float(anchors[ai, 0]), float(anchors[ai, 1])
             cx, cy = float(px[c_idx]), float(py[c_idx])
             d_full = float(dists[ci])
-            if d_full <= 0.99:
+            if d_full <= COVER_R:
                 continue
             ux_dir, uy_dir = (cx - ax) / d_full, (cy - ay) / d_full
             xmin, xmax = min(ax, cx) - 1.35, max(ax, cx) + 1.35
@@ -1332,21 +1505,19 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             sub = uncov[m_box]
             sub_px, sub_py, sub_pop = ux_all[m_box], uy_all[m_box], up_all[m_box]
             best_c_ratio, best_c_xy = -1.0, None
-            for slen in (max(0.05, d_full - 0.95), max(0.05, d_full - 0.45), d_full):
+            for slen in (max(0.05, d_full - 0.96), max(0.05, d_full - 0.45), d_full):
                 ex, ey = ax + ux_dir * slen, ay + uy_dir * slen
                 if abs(ex) > 30.0 or abs(ey) > 30.0:
                     continue
                 d2, _ = point_to_segment_dist_sq(sub_px, sub_py, ax, ay, ex, ey)
-                hit_mask = d2 <= 0.992 * 0.992
+                hit_mask = d2 <= COVER_R2
                 if not np.any(hit_mask):
                     continue
                 ratio = float(sub_pop[hit_mask].sum()) / slen
                 if ratio > best_c_ratio:
                     best_c_ratio, best_c_xy = ratio, (ex, ey)
                 if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_ri = None
-                    best_ci = None
+                    best_ratio, best_ri, best_ci = ratio, None, None
                     best_move = ("chain", ai, [(ex, ey)], sub[hit_mask])
             if best_c_xy is not None:
                 spur_top.append((best_c_ratio, ai, ax, ay, best_c_xy[0], best_c_xy[1], sub, sub_px, sub_py, sub_pop))
@@ -1361,14 +1532,12 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
                 if L < 0.04:
                     continue
                 d2, _ = point_to_segment_dist_sq(sub_px, sub_py, ax, ay, ex, ey)
-                hit_mask = d2 <= 0.992 * 0.992
+                hit_mask = d2 <= COVER_R2
                 if not np.any(hit_mask):
                     continue
                 ratio = float(sub_pop[hit_mask].sum()) / L
                 if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_ri = None
-                    best_ci = None
+                    best_ratio, best_ri, best_ci = ratio, None, None
                     best_move = ("chain", ai, [(ex, ey)], sub[hit_mask])
 
         if best_move is None:
@@ -1378,11 +1547,9 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
         elif best_ci is not None:
             used_cols.add(best_ci)
 
-        kind = best_move[0]
-        ai = best_move[1]
+        kind, ai = best_move[0], best_move[1]
         hit_idx = best_move[-1]
-        ei = int(anchor_ei[ai])
-        t = float(anchor_t[ai])
+        ei, t = int(anchor_ei[ai]), float(anchor_t[ai])
         u, v = edges[ei]
         split_happened = False
         if t <= 0.02:
@@ -1409,7 +1576,6 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
                 new_edge_ids.append(len(edges) - 1)
                 prev_node = nxt
         else:
-            # bidir: attach -> mid -> left AND mid -> right
             _, _, p_mid, p_left, p_right, _ = best_move
             ax0, ay0 = nodes[attach]
             if math.hypot(p_mid[0] - ax0, p_mid[1] - ay0) < 0.05:
@@ -1443,7 +1609,7 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
                 anchor_t = np.concatenate([anchor_t, np.linspace(0.0, 1.0, m)])
         tree = cKDTree(anchors)
 
-    # === POST-POLISH: Prune & retract spur tips ===
+    # Retract/prune greedy tips
     deg = [0] * len(nodes)
     for u, v in edges:
         deg[u] += 1
@@ -1453,7 +1619,7 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
     for u, v in edges:
         a, b = nodes[u], nodes[v]
         d2, _ = point_to_segment_dist_sq(px, py, a[0], a[1], b[0], b[1])
-        h = np.flatnonzero(d2 <= 0.992 * 0.992)
+        h = np.flatnonzero(d2 <= COVER_R2)
         edge_hits.append(h)
         cov_count[h] += 1
     cur_near = float(pop[cov_count > 0].sum() / total_pop)
@@ -1489,7 +1655,7 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             mid = 0.5 * (lo + hi)
             mx, my = bx + (tx - bx) * mid, by + (ty - by) * mid
             d2, _ = point_to_segment_dist_sq(oh_px, oh_py, bx, by, mx, my)
-            lost_share = float(oh_pop[d2 > 0.992 * 0.992].sum() / total_pop)
+            lost_share = float(oh_pop[d2 > COVER_R2].sum() / total_pop)
             if cur_near - lost_share >= target_near:
                 hi = mid
             else:
@@ -1499,7 +1665,7 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
             nodes[tip] = [nx_t, ny_t]
             cov_count[old_h] -= 1
             d2, _ = point_to_segment_dist_sq(px, py, bx, by, nx_t, ny_t)
-            new_h = np.flatnonzero(d2 <= 0.992 * 0.992)
+            new_h = np.flatnonzero(d2 <= COVER_R2)
             edge_hits[ei] = new_h
             cov_count[new_h] += 1
             cur_near = float(pop[cov_count > 0].sum() / total_pop)
@@ -1511,18 +1677,333 @@ def cover_with_corridors_and_spurs(G, n_peaks, people, target_near):
         used.add(v)
     kept = sorted(used)
     remap = {old: idx for idx, old in enumerate(kept)}
-    final_nodes = [nodes[old] for old in kept]
-    final_edges = [(remap[u], remap[v]) for u, v in final_edges]
-    return final_nodes, final_edges
+    return [nodes[old] for old in kept], [(remap[u], remap[v]) for u, v in final_edges]
+
+
+# === COLUMN-GENERATION 20-HEADING LATTICE MILP SET-COVER BRANCH REFINER ===
+def _split_core_and_branches(nodes, edges, n_peaks):
+    adj = [set() for _ in nodes]
+    for a, b in edges:
+        if a != b:
+            adj[a].add(b)
+            adj[b].add(a)
+    stack = [i for i in range(n_peaks, len(nodes)) if len(adj[i]) == 1]
+    peeled = []
+    while stack:
+        u = stack.pop()
+        if len(adj[u]) != 1:
+            continue
+        v = adj[u].pop()
+        adj[v].discard(u)
+        peeled.append((v, u))
+        if v >= n_peaks and len(adj[v]) == 1:
+            stack.append(v)
+    core = sorted((a, b) for a in range(len(nodes)) for b in adj[a] if a < b)
+    return core, peeled[::-1]
+
+
+def _corridor_lattice(px, py):
+    _, dx, dy = estimate_cell_area(px, py)
+    ys = np.unique(np.round(py, 3))
+    hx, hy = 0.5 * dx, 0.5 * dy
+    x0 = float(px[np.argmin(px * px + py * py)])
+    y0 = float(ys[np.argmin(np.abs(ys))])
+    i0, i1 = int(math.ceil((-29.9 - x0) / hx)), int(math.floor((29.9 - x0) / hx))
+    j0, j1 = int(math.ceil((-29.9 - y0) / hy)), int(math.floor((29.9 - y0) / hy))
+    ni, nj = i1 - i0 + 1, j1 - j0 + 1
+    half = [(1, 0), (2, 0), (3, 1), (2, 1), (1, 1), (1, 2), (0, 1), (0, 2), (-1, 2), (-1, 1), (-2, 1), (-3, 1)]
+    dirs = half + [(-a, -b) for a, b in half]
+    I, J = np.meshgrid(np.arange(ni), np.arange(nj), indexing="ij")
+    I, J = I.ravel(), J.ravel()
+    qx, qy = x0 + (I + i0) * hx, y0 + (J + j0) * hy
+    nq, nd = len(I), len(dirs)
+    head = np.full((nq, nd), -1, dtype=np.int32)
+    for d, (a, b) in enumerate(dirs):
+        ok = (I + a >= 0) & (I + a < ni) & (J + b >= 0) & (J + b < nj)
+        head[ok, d] = ((I + a) * nj + (J + b))[ok]
+    vec = np.array([(a * hx, b * hy) for a, b in dirs])
+    return qx, qy, head, vec, np.hypot(vec[:, 0], vec[:, 1])
+
+
+def _seg_d2(cx, cy, ax, ay, bx, by):
+    vx, vy = bx - ax, by - ay
+    t = np.clip(((cx - ax) * vx + (cy - ay) * vy) / np.maximum(vx * vx + vy * vy, 1e-12), 0.0, 1.0)
+    return (cx - ax - t * vx) ** 2 + (cy - ay - t * vy) ** 2
+
+
+def _cover_master(length, parent, cells, w, need, integral, cutoff=None, node_limit=260):
+    n, m = len(length), len(w)
+    non_empty = [np.asarray(c, dtype=int) for c in cells]
+    cj = np.concatenate([np.full(len(c), j, dtype=int) for j, c in enumerate(non_empty)]) if any(len(c) for c in non_empty) else np.empty(0, dtype=int)
+    ci = np.concatenate([c for c in non_empty if len(c)]) if len(cj) else np.empty(0, dtype=int)
+    kid = np.array([j for j in range(n) if parent[j] >= 0], dtype=int)
+    par = np.array([parent[j] for j in kid], dtype=int)
+    k = len(kid)
+    rows = np.concatenate([ci, np.arange(m), m + np.arange(k), m + np.arange(k), np.full(m, m + k)])
+    cols = np.concatenate([cj, n + np.arange(m), kid, par, n + np.arange(m)])
+    vals = np.concatenate([-np.ones(len(ci)), np.ones(m), np.ones(k), -np.ones(k), -w])
+    rhs = np.concatenate([np.zeros(m + k), [-need]])
+    nr = m + k + 1
+    if cutoff is not None:
+        rows = np.concatenate([rows, np.full(n, nr)])
+        cols = np.concatenate([cols, np.arange(n)])
+        vals = np.concatenate([vals, length])
+        rhs = np.concatenate([rhs, [cutoff]])
+        nr += 1
+    A = csc_matrix((vals, (rows, cols)), shape=(nr, n + m))
+    c = np.concatenate([length, np.zeros(m)])
+    if not integral:
+        r = linprog(c, A_ub=A, b_ub=rhs, bounds=(0.0, 1.0), method="highs")
+        if r.status != 0:
+            return None
+        return float(r.fun), r.x[:n], -r.ineqlin.marginals[:m], r.lower.marginals[:n]
+    r = milp(c=c, integrality=np.concatenate([np.ones(n), np.zeros(m)]), bounds=Bounds(0.0, 1.0),
+             constraints=LinearConstraint(A, -np.inf, rhs),
+             options={"node_limit": node_limit, "time_limit": 2.0, "mip_rel_gap": 2.0e-3})
+    return None if r.x is None else (float(r.fun), r.x[:n] > 0.5)
+
+
+def _rebuild_branches(xy, core, tail, tip, parent, ids, n_peaks):
+    out = [list(p) for p in xy]
+    cuts = {ei: [] for ei in range(len(core))}
+    links, made = [], {}
+    A = np.array([xy[a] for a, _ in core])
+    B = np.array([xy[b] for _, b in core])
+    hub = {}
+    for j in ids:
+        j = int(j)
+        if parent[j] >= 0:
+            s = made[parent[j]]
+        else:
+            key = (round(tail[j][0], 6), round(tail[j][1], 6))
+            if key not in hub:
+                d2 = _seg_d2(key[0], key[1], A[:, 0], A[:, 1], B[:, 0], B[:, 1])
+                ei = int(np.argmin(d2))
+                a, b = core[ei]
+                if math.dist(key, xy[a]) < 1e-3:
+                    hub[key] = a
+                elif math.dist(key, xy[b]) < 1e-3:
+                    hub[key] = b
+                else:
+                    out.append([tail[j][0], tail[j][1]])
+                    hub[key] = len(out) - 1
+                    cuts[ei].append((math.dist(key, xy[a]), hub[key]))
+            s = hub[key]
+        out.append([tip[j][0], tip[j][1]])
+        made[j] = len(out) - 1
+        links.append((s, made[j]))
+    for ei, (a, b) in enumerate(core):
+        run = [a] + [v for _, v in sorted(cuts[ei])] + [b]
+        links += list(zip(run, run[1:]))
+    used = sorted(set(range(n_peaks)) | {v for e in links for v in e})
+    remap = {v: i for i, v in enumerate(used)}
+    return [out[v] for v in used], [(remap[a], remap[b]) for a, b in links]
+
+
+def refine_branches(nodes, edges, n_peaks, people, target_near, rounds=2, prices=5):
+    X = np.asarray(people, dtype=float)
+    core, forest = _split_core_and_branches(nodes, edges, n_peaks)
+    xy = [(float(a), float(b)) for a, b in nodes]
+    cov = np.zeros(len(X), dtype=bool)
+    for a, b in core:
+        cov |= _seg_d2(X[:, 0], X[:, 1], *xy[a], *xy[b]) <= COVER_R2
+    total = float(X[:, 2].sum())
+    need_abs = target_near * total + 1e-5 * total - float(X[cov, 2].sum())
+    if need_abs <= 0:
+        # Core alone meets target_near! Drop all branches!
+        used = sorted(set(range(n_peaks)) | {v for e in core for v in e})
+        remap = {v: i for i, v in enumerate(used)}
+        return [list(xy[v]) for v in used], [(remap[a], remap[b]) for a, b in core]
+    if not forest:
+        return nodes, edges
+
+    U = X[~cov]
+    cx, cy, w = U[:, 0], U[:, 1], U[:, 2] / total * 1000.0
+    need, m = need_abs / total * 1000.0, len(U)
+
+    qx, qy, head, vec, alen = _corridor_lattice(X[:, 0], X[:, 1])
+    nq, nd = head.shape
+    ctree = cKDTree(U[:, :2])
+    K = 24
+    acell = np.full((nq, nd, K), m, dtype=np.int32)
+    for d in range(nd // 2):
+        mx, my = qx + 0.5 * vec[d, 0], qy + 0.5 * vec[d, 1]
+        _, idx = ctree.query(np.column_stack([mx, my]), k=K, distance_upper_bound=0.5 * alen[d] + COVER_R)
+        ux, uy = np.append(cx, 1e6)[idx], np.append(cy, 1e6)[idx]
+        good = _seg_d2(ux, uy, qx[:, None], qy[:, None], (qx + vec[d, 0])[:, None], (qy + vec[d, 1])[:, None]) <= COVER_R2
+        acell[:, d] = np.where(good, idx, m)
+        ok = head[:, d] >= 0
+        acell[head[ok, d], d + nd // 2] = acell[ok, d]
+    ang = np.arctan2(vec[:, 1], vec[:, 0])
+    preds = [[p for p in range(nd) if math.cos(ang[p] - ang[d]) > 0.25] for d in range(nd)]
+    ux, uy = np.append(cx, 1e6), np.append(cy, 1e6)
+    fresh = []
+    for d in range(nd):
+        c = acell[:, d]
+        fresh.append([np.flatnonzero(head[:, (p + nd // 2) % nd] >= 0) for p in preds[d]])
+        for k, p in enumerate(preds[d]):
+            at = fresh[d][k]
+            sub = c[at]
+            seen = _seg_d2(ux[sub], uy[sub], (qx[at] - vec[p, 0])[:, None], (qy[at] - vec[p, 1])[:, None],
+                           qx[at][:, None], qy[at][:, None]) <= COVER_R2
+            new = np.where(seen, m, sub)
+            fresh[d][k] = (at, head[at, (p + nd // 2) % nd], new)
+
+    core_pts = []
+    for a, b in core:
+        s = max(1, int(math.ceil(math.dist(xy[a], xy[b]) / 0.22)))
+        for k in range(s + 1):
+            core_pts.append((xy[a][0] + (xy[b][0] - xy[a][0]) * k / s, xy[a][1] + (xy[b][1] - xy[a][1]) * k / s))
+    core_pts = np.array(core_pts)
+
+    tail, tip, parent, length, cells, reach = [], [], [], [], [], []
+
+    def add_piece(a, b, par):
+        tail.append(a)
+        tip.append(b)
+        parent.append(par)
+        length.append(math.dist(a, b))
+        hit = _seg_d2(cx, cy, *a, *b) <= COVER_R2
+        if par >= 0:
+            hit_new = hit & ~reach[par]
+            reach.append(hit | reach[par])
+        else:
+            hit_new = hit
+            reach.append(hit)
+        cells.append(np.flatnonzero(hit_new))
+        return len(tail) - 1
+
+    def add_line(a, b, par, step):
+        s = max(1, int(math.ceil(math.dist(a, b) / step)))
+        prev = a
+        for k in range(1, s + 1):
+            q = b if k == s else (a[0] + (b[0] - a[0]) * k / s, a[1] + (b[1] - a[1]) * k / s)
+            par = add_piece(prev, q, par)
+            prev = q
+        return par
+
+    owner = {}
+    for a, b in forest:
+        owner[b] = add_line(xy[a], xy[b], owner.get(a, -1), 0.6)
+    chosen = np.ones(len(tail), dtype=bool)
+    best = start = float(sum(length))
+
+    def price(dual, x):
+        live = np.flatnonzero(x > 0.3)
+        pts = np.vstack([core_pts] + ([np.array([tip[j] for j in live])] if len(live) else []))
+        dist, near = cKDTree(pts).query(np.column_stack([qx, qy]), distance_upper_bound=2.6)
+        W = np.append(dual, 0.0)
+        gain0 = W[acell].sum(axis=2)
+        V = -dist[:, None] + gain0 - alen[None, :]
+        V[head < 0] = -np.inf
+        hist, back = [V], []
+        steps = [[W[f[2]].sum(axis=1) for f in fresh[d]] for d in range(nd)]
+        for _k in range(13):
+            N = np.full((nq, nd), -np.inf)
+            B = np.full((nq, nd), -1, dtype=np.int8)
+            for d in range(nd):
+                for (at, frm, _), g, p in zip(fresh[d], steps[d], preds[d]):
+                    v = V[frm, p] + g
+                    up = v > N[at, d]
+                    hit = at[up]
+                    N[hit, d] = v[up]
+                    B[hit, d] = p
+                N[:, d] -= alen[d]
+            N[head < 0] = -np.inf
+            hist.append(N)
+            back.append(B)
+            V = N
+        H = np.stack(hist)
+        top = H.max(axis=0)
+        flat = top.ravel()
+        cand = np.flatnonzero(flat > 0.02)
+        cand = cand[np.argsort(-flat[cand], kind="stable")][:5500]
+        ends, added = [], 0
+        for f in cand:
+            q, d = divmod(int(f), nd)
+            e = head[q, d]
+            ex, ey = qx[e], qy[e]
+            if any((ex - a) ** 2 + (ey - b) ** 2 < 0.72 for a, b in ends):
+                continue
+            ends.append((ex, ey))
+            k = int(np.argmax(H[:, q, d]))
+            path = [int(e), q]
+            while k > 0:
+                p = int(back[k - 1][q, d])
+                q = int(head[q, (p + nd // 2) % nd])
+                d = p
+                path.append(q)
+                k -= 1
+            path.reverse()
+            s = int(near[q])
+            par = -1 if s < len(core_pts) else int(live[s - len(core_pts)])
+            at = (float(pts[s][0]), float(pts[s][1]))
+            pp = [(float(qx[v]), float(qy[v])) for v in path]
+            if math.dist(at, pp[0]) > 0.02:
+                par = add_piece(at, pp[0], par)
+            else:
+                pp[0] = at
+            for a, b in zip(pp, pp[1:]):
+                par = add_piece(a, b, par)
+            added += 1
+            if added >= 48:
+                break
+        return added
+
+    for _r in range(rounds):
+        sol = None
+        for _p in range(prices):
+            sol = _cover_master(np.array(length), parent, cells, w, need, False)
+            if sol is None or _p == prices - 1 or price(sol[2], sol[1]) == 0:
+                break
+        if sol is None:
+            break
+        lb, x, _, rc = sol
+        keep = np.zeros(len(tail), dtype=bool)
+        for j in range(len(tail)):
+            keep[j] = rc[j] <= best - lb and (parent[j] < 0 or keep[parent[j]])
+        ids = np.flatnonzero(keep)
+        if best - lb < 0.05 or not len(ids):
+            break
+        got = None
+        for thin in (0.02, None):
+            sel = ids
+            if thin is not None:
+                on = (x > thin)
+                on[:len(chosen)] |= chosen
+                sel = np.array([j for j in ids if on[j]], dtype=int)
+                pos = {}
+                for j in sel:
+                    if parent[j] < 0 or parent[j] in pos:
+                        pos[int(j)] = len(pos)
+                sel = np.array(sorted(pos), dtype=int)
+                if not len(sel):
+                    continue
+            else:
+                pos = {int(j): i for i, j in enumerate(sel)}
+                if len(sel) > 950:
+                    continue
+            res = _cover_master(np.array(length)[sel], [pos.get(parent[j], -1) for j in sel], [cells[j] for j in sel],
+                                w, need, True, best - 0.05, 420)
+            if res is not None and res[0] < best - 0.04:
+                got = np.zeros(len(tail), dtype=bool)
+                got[sel[res[1]]] = True
+                best = res[0]
+                chosen = got
+        if got is None:
+            break
+        ids = np.flatnonzero(chosen)
+        pos = {int(j): i for i, j in enumerate(ids)}
+        tail, tip, length, cells, reach = ([z[j] for j in ids] for z in (tail, tip, length, cells, reach))
+        parent = [pos.get(parent[j], -1) for j in ids]
+        chosen = np.ones(len(ids), dtype=bool)
+
+    if best > start - 0.05:
+        return nodes, edges
+    return _rebuild_branches(xy, core, tail, tip, parent, np.flatnonzero(chosen), n_peaks)
 
 
 def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near, target_detour, bridge_share_budget):
-    """Unify cover corridors with the backbone:
-    1. Try short stitch edges (<= 3.0 km) between graph-distant nodes (>= 9 km apart in graph) that
-       enable pruning a MUCH longer backbone edge while keeping connectivity, detour, bridge budget,
-       and people_near intact!
-    2. Prune any remaining redundant edges (backbone or corridor) in descending length order.
-    """
     P = np.asarray(peaks_xy, dtype=float)
     X = np.asarray(people, dtype=float)
     px, py, pop = X[:, 0], X[:, 1], X[:, 2]
@@ -1540,6 +2021,73 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
             G.add_edge(u, v, km=math.hypot(bx - ax, by - ay))
     planarize_crossings(G)
 
+    # Ensure exact bridge_share_budget & detour on true full-network total_km
+    for _ in range(30):
+        cur_bkm = peak_bridge_km(G, n_peaks)
+        if cur_bkm <= bridge_share_budget * total_km(G) + 1e-6:
+            break
+        bridges = list(nx.bridges(G))
+        if not bridges:
+            break
+        H = G.copy()
+        H.remove_edges_from(bridges)
+        comps = list(nx.connected_components(H))
+        comp_id = {u: idx for idx, c in enumerate(comps) for u in c}
+        peak_comps = {comp_id[i] for i in range(n_peaks)}
+        if len(peak_comps) <= 1:
+            break
+        T = nx.Graph()
+        for idx in range(len(comps)):
+            T.add_node(idx)
+        for u, v in bridges:
+            T.add_edge(comp_id[u], comp_id[v], km=G[u][v]["km"])
+        pruned_T = T.copy()
+        ch = True
+        while ch:
+            ch = False
+            for c in list(pruned_T.nodes()):
+                if pruned_T.degree(c) == 1 and c not in peak_comps:
+                    pruned_T.remove_node(c)
+                    ch = True
+        leaves = [c for c in pruned_T.nodes() if pruned_T.degree(c) == 1]
+        all_edges = list(G.edges())
+        best_mv, best_sc = None, float("inf")
+        for ci in leaves:
+            t_bkm = nx.single_source_dijkstra_path_length(pruned_T, ci, weight="km")
+            for u in comps[ci]:
+                ux, uy = G.nodes[u]["xy"]
+                for a, b in all_edges:
+                    if a == u or b == u:
+                        continue
+                    ca, cb = comp_id[a], comp_id[b]
+                    if ca == ci and cb == ci:
+                        continue
+                    bg = max(0.5, float(max(t_bkm.get(ca, 0.0), t_bkm.get(cb, 0.0))))
+                    ax, ay = G.nodes[a]["xy"]
+                    bx, by = G.nodes[b]["xy"]
+                    qx, qy, t, dp = project_point_to_seg(ux, uy, ax, ay, bx, by)
+                    sc = dp / bg
+                    if sc < best_sc and dp >= 0.05:
+                        best_sc, best_mv = sc, (u, a, b, qx, qy, t, dp)
+        if best_mv is None:
+            break
+        u, a, b, qx, qy, t, dp = best_mv
+        ux, uy = G.nodes[u]["xy"]
+        ax, ay = G.nodes[a]["xy"]
+        bx, by = G.nodes[b]["xy"]
+        if t <= 0.05:
+            G.add_edge(u, a, km=math.hypot(ux - ax, uy - ay))
+        elif t >= 0.95:
+            G.add_edge(u, b, km=math.hypot(ux - bx, uy - by))
+        else:
+            nid = max(G.nodes()) + 1
+            G.add_node(nid, xy=(float(qx), float(qy)))
+            G.remove_edge(a, b)
+            G.add_edge(a, nid, km=math.hypot(ax - qx, ay - qy))
+            G.add_edge(nid, b, km=math.hypot(bx - qx, by - qy))
+            G.add_edge(u, nid, km=dp)
+        planarize_crossings(G)
+
     def edge_hits_map(Gr):
         hm = {}
         cc = np.zeros(len(X), dtype=np.int32)
@@ -1548,7 +2096,7 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
             ax, ay = Gr.nodes[u]["xy"]
             bx, by = Gr.nodes[v]["xy"]
             d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
-            h = np.flatnonzero(d2 <= 0.992 * 0.992)
+            h = np.flatnonzero(d2 <= COVER_R2)
             hm[key] = h
             cc[h] += 1
         return hm, cc
@@ -1556,36 +2104,50 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
     def unified_prune(Gr):
         hm, cc = edge_hits_map(Gr)
         cur_near = float(pop[cc > 0].sum() / total_pop)
+        cur_tkm = total_km(Gr)
+        cur_bkm = peak_bridge_km(Gr, n_peaks)
         changed = True
         while changed:
             changed = False
-            cand = sorted([(d["km"], u, v) for u, v, d in Gr.edges(data=True) if d["km"] >= 0.8], reverse=True)
+            cand = sorted([(d["km"], u, v) for u, v, d in Gr.edges(data=True) if d["km"] >= 0.30], reverse=True)
             for km, u, v in cand:
+                if not Gr.has_edge(u, v):
+                    continue
                 key = (min(u, v), max(u, v))
                 h = hm[key]
                 only_h = h[cc[h] == 1]
                 loss = float(pop[only_h].sum() / total_pop)
                 if cur_near - loss < target_near:
                     continue
+                # O(1) fast path for non-peak degree-1 leaf spurs (cannot alter peak distances or peak bridges!)
+                if (u >= n_peaks and Gr.degree(u) == 1) or (v >= n_peaks and Gr.degree(v) == 1):
+                    if cur_bkm <= bridge_share_budget * max(1.0, cur_tkm - km) + 1e-6:
+                        leaf = u if (u >= n_peaks and Gr.degree(u) == 1) else v
+                        Gr.remove_node(leaf)
+                        cc[h] -= 1
+                        del hm[key]
+                        cur_near -= loss
+                        cur_tkm -= km
+                        changed = True
+                    continue
                 Gr.remove_edge(u, v)
                 if not nx.is_connected(Gr):
-                    # Keep peak component if all peaks stay connected and removed piece isn't needed for pop
                     comp0 = nx.node_connected_component(Gr, 0)
                     if not all(p in comp0 for p in range(n_peaks)):
                         Gr.add_edge(u, v, km=km)
                         continue
                     dropped_edges = [(a, b) for a, b in Gr.edges() if a not in comp0]
-                    # Check combined pop loss of dropped component + (u, v)
                     test_cc = cc.copy()
                     test_cc[h] -= 1
                     for a, b in dropped_edges:
                         test_cc[hm[(min(a, b), max(a, b))]] -= 1
-                    new_near = float(pop[test_cc > 0].sum() / total_pop)
-                    if new_near < target_near:
+                    if float(pop[test_cc > 0].sum() / total_pop) < target_near:
                         Gr.add_edge(u, v, km=km)
                         continue
                     Gr_sub = Gr.subgraph(comp0).copy()
-                    if peak_bridge_km(Gr_sub, n_peaks) > bridge_share_budget * total_km(Gr_sub) + 1e-6:
+                    nbkm = peak_bridge_km(Gr_sub, n_peaks)
+                    ntkm = total_km(Gr_sub)
+                    if nbkm > bridge_share_budget * ntkm + 1e-6:
                         Gr.add_edge(u, v, km=km)
                         continue
                     dm = all_pairs_peak_dist(Gr_sub, n_peaks)
@@ -1593,11 +2155,14 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
                         Gr = Gr_sub
                         hm, cc = edge_hits_map(Gr)
                         cur_near = float(pop[cc > 0].sum() / total_pop)
+                        cur_tkm, cur_bkm = ntkm, nbkm
                         changed = True
                         break
                     Gr.add_edge(u, v, km=km)
                     continue
-                if peak_bridge_km(Gr, n_peaks) > bridge_share_budget * total_km(Gr) + 1e-6:
+                ntkm = cur_tkm - km
+                nbkm = peak_bridge_km(Gr, n_peaks)
+                if nbkm > bridge_share_budget * ntkm + 1e-6:
                     Gr.add_edge(u, v, km=km)
                     continue
                 dm = all_pairs_peak_dist(Gr, n_peaks)
@@ -1605,7 +2170,7 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
                     cc[h] -= 1
                     del hm[key]
                     cur_near -= loss
-                    # Trim degree-0 non-peak nodes
+                    cur_tkm, cur_bkm = ntkm, nbkm
                     for end in (u, v):
                         if end >= n_peaks and Gr.degree(end) == 0:
                             Gr.remove_node(end)
@@ -1614,52 +2179,232 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
                 Gr.add_edge(u, v, km=km)
         return Gr
 
-    # Pass 1: prune any edges made redundant by corridors
     G = unified_prune(G)
 
-    # Pass 2: Try up to 12 short stitch shortcuts (<= 3.2 km between graph-far nodes) that unlock net track savings!
-    for _ in range(12):
-        node_ids = list(G.nodes())
-        coords = np.array([G.nodes[u]["xy"] for u in node_ids], dtype=float)
-        kt = cKDTree(coords)
-        pairs = kt.query_pairs(3.2)
-        cands = []
-        # Compute quick hop/km filter using a single pass on longest edges' endpoints & tips
-        for ia, ib in pairs:
-            u, v = node_ids[ia], node_ids[ib]
-            if G.has_edge(u, v):
-                continue
-            d_euc = float(math.hypot(coords[ia, 0] - coords[ib, 0], coords[ia, 1] - coords[ib, 1]))
-            if d_euc < 0.25:
-                continue
-            # Prefer stitching leaf tips or degree-2 nodes across separate branches
-            if G.degree(u) == 1 or G.degree(v) == 1:
-                cands.append((d_euc, u, v))
-        cands.sort()
-        improved = False
+    # Short stitch shortcuts from degree-1 branch tips onto nearby non-incident edges to close corridor loops & drop long backbone arcs
+    for _ in range(10):
         base_km = total_km(G)
+        tip_cands = []
+        g_edges = list(G.edges())
+        for u in G.nodes():
+            if G.degree(u) != 1:
+                continue
+            ux, uy = G.nodes[u]["xy"]
+            best_p = None
+            best_dp = 2.5
+            for a, b in g_edges:
+                if a == u or b == u or G.has_edge(u, a) or G.has_edge(u, b):
+                    continue
+                ax, ay = G.nodes[a]["xy"]
+                bx, by = G.nodes[b]["xy"]
+                if min(ax, bx) - best_dp > ux or max(ax, bx) + best_dp < ux:
+                    continue
+                if min(ay, by) - best_dp > uy or max(ay, by) + best_dp < uy:
+                    continue
+                qx, qy, t, dp = project_point_to_seg(ux, uy, ax, ay, bx, by)
+                if 0.12 <= dp < best_dp:
+                    best_dp = dp
+                    best_p = (dp, u, a, b, qx, qy, t)
+            if best_p is not None:
+                tip_cands.append(best_p)
+        tip_cands.sort(key=lambda x: x[0])
+        improved = False
         checked = 0
-        for d_euc, u, v in cands:
-            if checked >= 18:
+        for dp, u, a, b, qx, qy, t in tip_cands[:24]:
+            if checked >= 10:
                 break
-            gdist = nx.shortest_path_length(G, u, v, weight="km")
-            if gdist < max(9.0, 3.2 * d_euc):
+            req_d = max(7.0, 3.8 * dp)
+            near_ball = nx.single_source_dijkstra_path_length(G, u, cutoff=req_d, weight="km")
+            if a in near_ball or b in near_ball:
                 continue
             checked += 1
             G2 = G.copy()
-            G2.add_edge(u, v, km=d_euc)
+            ux, uy = G2.nodes[u]["xy"]
+            ax, ay = G2.nodes[a]["xy"]
+            bx, by = G2.nodes[b]["xy"]
+            if t <= 0.05:
+                G2.add_edge(u, a, km=math.hypot(ux - ax, uy - ay))
+            elif t >= 0.95:
+                G2.add_edge(u, b, km=math.hypot(ux - bx, uy - by))
+            else:
+                nid = max(G2.nodes()) + 1
+                G2.add_node(nid, xy=(float(qx), float(qy)))
+                G2.remove_edge(a, b)
+                G2.add_edge(a, nid, km=math.hypot(ax - qx, ay - qy))
+                G2.add_edge(nid, b, km=math.hypot(bx - qx, by - qy))
+                G2.add_edge(u, nid, km=dp)
             planarize_crossings(G2)
             G2 = unified_prune(G2)
-            if total_km(G2) + 0.6 < base_km:
+            if total_km(G2) + 0.40 < base_km:
                 G = G2
                 improved = True
                 break
         if not improved:
             break
 
-    # Pass 3: Final Weiszfeld compression on non-peak junction nodes (deg >= 3) preserving all 3 metrics!
+    # Post-branch constrained Steiner splits on <108-deg V/T-junctions + continuous dogleg/Weiszfeld/2D-tip polish!
     hm, cc = edge_hits_map(G)
-    for _wr in range(2):
+    tried_st = set()
+    for _st_it in range(45):
+        best_sv, best_st = 0.11, None
+        for p in list(G.nodes()):
+            if G.degree(p) < 2:
+                continue
+            if p >= n_peaks and G.degree(p) == 2:
+                continue
+            nbrs = list(G.neighbors(p))
+            px0, py0 = G.nodes[p]["xy"]
+            for i_n in range(len(nbrs)):
+                a = nbrs[i_n]
+                ax, ay = G.nodes[a]["xy"]
+                la = math.hypot(ax - px0, ay - py0)
+                if la < 0.70:
+                    continue
+                for j_n in range(i_n + 1, len(nbrs)):
+                    b = nbrs[j_n]
+                    tkey = (p, min(a, b), max(a, b))
+                    if tkey in tried_st:
+                        continue
+                    bx, by = G.nodes[b]["xy"]
+                    lb = math.hypot(bx - px0, by - py0)
+                    if lb < 0.70:
+                        continue
+                    cos_t = ((ax - px0) * (bx - px0) + (ay - py0) * (by - py0)) / (la * lb)
+                    if cos_t <= -0.31:
+                        continue
+                    pts = np.array([[px0, py0], [ax, ay], [bx, by]], dtype=float)
+                    s = pts.mean(axis=0)
+                    for _w in range(18):
+                        diffs = pts - s
+                        ds = np.hypot(diffs[:, 0], diffs[:, 1])
+                        if np.any(ds < 1e-4):
+                            break
+                        wt = 1.0 / ds
+                        s = (pts * wt[:, None]).sum(axis=0) / wt.sum()
+                    d0, d1, d2 = (float(math.hypot(*(pts[k] - s))) for k in range(3))
+                    sv = (la + lb) - (d0 + d1 + d2)
+                    if sv > best_sv and min(d0, d1, d2) > 0.14 and abs(s[0]) <= 30.0 and abs(s[1]) <= 30.0:
+                        best_sv, best_st = sv, (p, a, b, float(s[0]), float(s[1]), d0, d1, d2, tkey)
+        if best_st is None:
+            break
+        p, a, b, sx, sy, d0, d1, d2, tkey = best_st
+        tried_st.add(tkey)
+        kpa, kpb = (min(p, a), max(p, a)), (min(p, b), max(p, b))
+        test_cc = cc.copy()
+        test_cc[hm[kpa]] -= 1
+        test_cc[hm[kpb]] -= 1
+        px0, py0 = G.nodes[p]["xy"]
+        ax, ay = G.nodes[a]["xy"]
+        bx, by = G.nodes[b]["xy"]
+        h0 = np.flatnonzero(point_to_segment_dist_sq(px, py, px0, py0, sx, sy)[0] <= COVER_R2)
+        h1 = np.flatnonzero(point_to_segment_dist_sq(px, py, ax, ay, sx, sy)[0] <= COVER_R2)
+        h2 = np.flatnonzero(point_to_segment_dist_sq(px, py, bx, by, sx, sy)[0] <= COVER_R2)
+        test_cc[h0] += 1
+        test_cc[h1] += 1
+        test_cc[h2] += 1
+        if float(pop[test_cc > 0].sum() / total_pop) < target_near:
+            continue
+        old_pa, old_pb = G[p][a]["km"], G[p][b]["km"]
+        sid = max(G.nodes()) + 1
+        G.remove_edge(p, a)
+        G.remove_edge(p, b)
+        G.add_node(sid, xy=(sx, sy))
+        G.add_edge(p, sid, km=d0)
+        G.add_edge(a, sid, km=d1)
+        G.add_edge(b, sid, km=d2)
+        bad_st = False
+        if peak_bridge_km(G, n_peaks) > bridge_share_budget * total_km(G) + 1e-6:
+            bad_st = True
+        else:
+            dm = all_pairs_peak_dist(G, n_peaks)
+            if float((dm[iu, ju] / D[iu, ju]).mean()) > target_detour + 0.004:
+                bad_st = True
+        if bad_st:
+            G.remove_node(sid)
+            G.add_edge(p, a, km=old_pa)
+            G.add_edge(p, b, km=old_pb)
+        else:
+            cc = test_cc
+            del hm[kpa]
+            del hm[kpb]
+            hm[(min(p, sid), max(p, sid))] = h0
+            hm[(min(a, sid), max(a, sid))] = h1
+            hm[(min(b, sid), max(b, sid))] = h2
+
+    for _dg_round in range(3):
+        for u in list(G.nodes()):
+            if u < n_peaks or not G.has_node(u) or G.degree(u) != 2:
+                continue
+            a, b = list(G.neighbors(u))
+            if a == b:
+                continue
+            ux0, uy0 = G.nodes[u]["xy"]
+            ax, ay = G.nodes[a]["xy"]
+            bx, by = G.nodes[b]["xy"]
+            dab = math.hypot(bx - ax, by - ay)
+            old_l = G[u][a]["km"] + G[u][b]["km"]
+            if dab + 0.015 >= old_l:
+                continue
+            ka, kb = (min(u, a), max(u, a)), (min(u, b), max(u, b))
+            if not G.has_edge(a, b):
+                test_cc = cc.copy()
+                test_cc[hm[ka]] -= 1
+                test_cc[hm[kb]] -= 1
+                d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
+                nh = np.flatnonzero(d2 <= COVER_R2)
+                test_cc[nh] += 1
+                if float(pop[test_cc > 0].sum() / total_pop) >= target_near:
+                    G.remove_node(u)
+                    G.add_edge(a, b, km=dab)
+                    if peak_bridge_km(G, n_peaks) <= bridge_share_budget * total_km(G) + 1e-6:
+                        cc = test_cc
+                        del hm[ka]
+                        del hm[kb]
+                        hm[(min(a, b), max(a, b))] = nh
+                        continue
+                    G.remove_edge(a, b)
+                    G.add_node(u, xy=(ux0, uy0))
+                    G.add_edge(u, a, km=math.hypot(ux0 - ax, uy0 - ay))
+                    G.add_edge(u, b, km=math.hypot(ux0 - bx, uy0 - by))
+
+            # Partial dogleg corner-cutting: binary-search sliding u toward projection on a--b!
+            qx, qy, _, dp_u = project_point_to_seg(ux0, uy0, ax, ay, bx, by)
+            if dp_u < 0.05:
+                continue
+            base_cc = cc.copy()
+            base_cc[hm[ka]] -= 1
+            base_cc[hm[kb]] -= 1
+            best_al, best_ha, best_hb, best_xy = 0.0, None, None, None
+            lo, hi = 0.0, 0.96
+            for _bs in range(7):
+                mid = 0.5 * (lo + hi)
+                mx, my = ux0 + mid * (qx - ux0), uy0 + mid * (qy - uy0)
+                ha = np.flatnonzero(point_to_segment_dist_sq(px, py, ax, ay, mx, my)[0] <= COVER_R2)
+                hb = np.flatnonzero(point_to_segment_dist_sq(px, py, mx, my, bx, by)[0] <= COVER_R2)
+                tcc = base_cc.copy()
+                tcc[ha] += 1
+                tcc[hb] += 1
+                if float(pop[tcc > 0].sum() / total_pop) >= target_near:
+                    best_al, best_ha, best_hb, best_xy = mid, ha, hb, (mx, my)
+                    lo = mid
+                else:
+                    hi = mid
+            if best_al > 0.08 and best_xy is not None:
+                mx, my = best_xy
+                nla, nlb = math.hypot(mx - ax, my - ay), math.hypot(mx - bx, my - by)
+                if nla + nlb + 0.02 < old_l:
+                    cur_bkm_u = peak_bridge_km(G, n_peaks)
+                    if cur_bkm_u <= bridge_share_budget * (total_km(G) - (old_l - (nla + nlb))) + 1e-6:
+                        G.nodes[u]["xy"] = (float(mx), float(my))
+                        G[u][a]["km"] = nla
+                        G[u][b]["km"] = nlb
+                        base_cc[best_ha] += 1
+                        base_cc[best_hb] += 1
+                        cc = base_cc
+                        hm[ka] = best_ha
+                        hm[kb] = best_hb
+
+    for _wr in range(3):
         for u in list(G.nodes()):
             if u < n_peaks or G.degree(u) < 3:
                 continue
@@ -1668,68 +2413,145 @@ def unified_merge_and_prune(nodes, edges, n_peaks, peaks_xy, people, target_near
             s = np.array(G.nodes[u]["xy"], dtype=float)
             old_xy = tuple(s)
             old_len = sum(G[u][v]["km"] for v in nbrs)
-            for _w in range(12):
+            for _w in range(16):
                 diffs = pts - s
                 ds = np.hypot(diffs[:, 0], diffs[:, 1])
                 if np.any(ds < 1e-4):
                     break
                 w = 1.0 / ds
                 s = (pts * w[:, None]).sum(axis=0) / w.sum()
-            new_len = float(np.hypot(*(pts - s).T).sum())
-            if new_len + 0.04 >= old_len or abs(s[0]) > 30.0 or abs(s[1]) > 30.0:
-                continue
-            # Check coverage delta on incident edges only
-            test_cc = cc.copy()
-            new_hits = {}
-            for v in nbrs:
-                key = (min(u, v), max(u, v))
-                test_cc[hm[key]] -= 1
-                vx, vy = G.nodes[v]["xy"]
-                d2, _ = point_to_segment_dist_sq(px, py, float(s[0]), float(s[1]), vx, vy)
-                nh = np.flatnonzero(d2 <= 0.992 * 0.992)
-                new_hits[key] = nh
-                test_cc[nh] += 1
-            if float(pop[test_cc > 0].sum() / total_pop) < target_near:
-                continue
-            G.nodes[u]["xy"] = (float(s[0]), float(s[1]))
-            for v in nbrs:
-                vx, vy = G.nodes[v]["xy"]
-                G[u][v]["km"] = math.hypot(vx - s[0], vy - s[1])
-            bad = False
-            if peak_bridge_km(G, n_peaks) > bridge_share_budget * total_km(G) + 1e-6:
-                bad = True
-            else:
-                dm = all_pairs_peak_dist(G, n_peaks)
-                if float((dm[iu, ju] / D[iu, ju]).mean()) > target_detour + 0.004:
-                    bad = True
-            if bad:
-                G.nodes[u]["xy"] = old_xy
+            for alpha in (1.0, 0.72, 0.48, 0.25):
+                cand_s = (old_xy[0] + alpha * (float(s[0]) - old_xy[0]), old_xy[1] + alpha * (float(s[1]) - old_xy[1]))
+                if abs(cand_s[0]) > 30.0 or abs(cand_s[1]) > 30.0:
+                    continue
+                new_len = sum(math.hypot(G.nodes[v]["xy"][0] - cand_s[0], G.nodes[v]["xy"][1] - cand_s[1]) for v in nbrs)
+                if new_len + 0.025 >= old_len:
+                    continue
+                test_cc = cc.copy()
+                new_hits = {}
+                for v in nbrs:
+                    key = (min(u, v), max(u, v))
+                    test_cc[hm[key]] -= 1
+                    vx, vy = G.nodes[v]["xy"]
+                    d2, _ = point_to_segment_dist_sq(px, py, cand_s[0], cand_s[1], vx, vy)
+                    nh = np.flatnonzero(d2 <= COVER_R2)
+                    new_hits[key] = nh
+                    test_cc[nh] += 1
+                if float(pop[test_cc > 0].sum() / total_pop) < target_near:
+                    continue
+                G.nodes[u]["xy"] = cand_s
                 for v in nbrs:
                     vx, vy = G.nodes[v]["xy"]
-                    G[u][v]["km"] = math.hypot(vx - old_xy[0], vy - old_xy[1])
-            else:
-                cc = test_cc
-                for k, nh in new_hits.items():
-                    hm[k] = nh
+                    G[u][v]["km"] = math.hypot(vx - cand_s[0], vy - cand_s[1])
+                bad = False
+                if peak_bridge_km(G, n_peaks) > bridge_share_budget * total_km(G) + 1e-6:
+                    bad = True
+                else:
+                    dm = all_pairs_peak_dist(G, n_peaks)
+                    if float((dm[iu, ju] / D[iu, ju]).mean()) > target_detour + 0.004:
+                        bad = True
+                if bad:
+                    G.nodes[u]["xy"] = old_xy
+                    for v in nbrs:
+                        vx, vy = G.nodes[v]["xy"]
+                        G[u][v]["km"] = math.hypot(vx - old_xy[0], vy - old_xy[1])
+                else:
+                    cc = test_cc
+                    for k, nh in new_hits.items():
+                        hm[k] = nh
+                    break
+
+    # 2D Angular + Radial Tip Retraction on degree-1 non-peak leaf spurs
+    ang_deltas = (0.0, 0.12, -0.12, 0.24, -0.24, 0.38, -0.38, 0.52, -0.52)
+    for u in list(G.nodes()):
+        if u < n_peaks or not G.has_node(u) or G.degree(u) != 1:
+            continue
+        base = next(G.neighbors(u))
+        key = (min(u, base), max(u, base))
+        old_h = hm[key]
+        only_here = old_h[cc[old_h] == 1]
+        cur_near = float(pop[cc > 0].sum() / total_pop)
+        loss = float(pop[only_here].sum() / total_pop)
+        old_km = G[u][base]["km"]
+        if cur_near - loss >= target_near:
+            if peak_bridge_km(G, n_peaks) <= bridge_share_budget * max(1.0, total_km(G) - old_km) + 1e-6:
+                cc[old_h] -= 1
+                del hm[key]
+                G.remove_node(u)
+                continue
+        if len(only_here) == 0 or old_km < 0.22:
+            continue
+        bx, by = G.nodes[base]["xy"]
+        tx, ty = G.nodes[u]["xy"]
+        base_theta = math.atan2(ty - by, tx - bx)
+        # Local box of uncovered + uniquely-covered cells for fast exact check across rotated angles
+        pad = old_km + 1.35
+        mbox = (px >= bx - pad) & (px <= bx + pad) & (py >= by - pad) & (py <= by + pad)
+        loc_idx = np.flatnonzero(mbox)
+        base_cc_loc = cc[loc_idx].copy()
+        in_old = np.isin(loc_idx, old_h)
+        base_cc_loc[in_old] -= 1
+        zero_mask = base_cc_loc == 0
+        z_px, z_py, z_pop = px[loc_idx[zero_mask]], py[loc_idx[zero_mask]], pop[loc_idx[zero_mask]]
+        near_without_u = cur_near - loss
+
+        best_len = old_km
+        best_tip = None
+        for dth in ang_deltas:
+            th = base_theta + dth
+            ct, st = math.cos(th), math.sin(th)
+            ex_f, ey_f = bx + ct * old_km, by + st * old_km
+            if abs(ex_f) > 30.0 or abs(ey_f) > 30.0:
+                continue
+            d2_full, _ = point_to_segment_dist_sq(z_px, z_py, bx, by, ex_f, ey_f)
+            if near_without_u + float(z_pop[d2_full <= COVER_R2].sum() / total_pop) < target_near:
+                continue
+            lo, hi = 0.04, old_km
+            for _bs in range(8):
+                mid = 0.5 * (lo + hi)
+                mx, my = bx + ct * mid, by + st * mid
+                d2_m, _ = point_to_segment_dist_sq(z_px, z_py, bx, by, mx, my)
+                if near_without_u + float(z_pop[d2_m <= COVER_R2].sum() / total_pop) >= target_near:
+                    hi = mid
+                else:
+                    lo = mid
+            if hi + 0.02 < best_len:
+                best_len = hi
+                best_tip = (bx + ct * hi, by + st * hi)
+        if best_tip is not None:
+            if peak_bridge_km(G, n_peaks) <= bridge_share_budget * max(1.0, total_km(G) - (old_km - best_len)) + 1e-6:
+                nx_t, ny_t = best_tip
+                G.nodes[u]["xy"] = (float(nx_t), float(ny_t))
+                G[u][base]["km"] = math.hypot(nx_t - bx, ny_t - by)
+                cc[old_h] -= 1
+                d2, _ = point_to_segment_dist_sq(px, py, bx, by, nx_t, ny_t)
+                nh = np.flatnonzero(d2 <= COVER_R2)
+                hm[key] = nh
+                cc[nh] += 1
 
     kept = sorted(G.nodes())
     remap = {old: idx for idx, old in enumerate(kept)}
-    final_nodes = [list(G.nodes[old]["xy"]) for old in kept]
-    final_edges = [(remap[u], remap[v]) for u, v in G.edges()]
-    return final_nodes, final_edges
+    return [list(G.nodes[old]["xy"]) for old in kept], [(remap[u], remap[v]) for u, v in G.edges()]
 
 
-def prune_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, target_near, target_detour, bridge_share_budget):
-    """After corridors close loops and lower detour/cut_off_share, long backbone edges become
-    structurally redundant but were shielded from pruning by a few unique residents. Drop any
-    structurally redundant edge whose length outweighs the cost of re-covering its unique
-    residents with compact spurs, then re-cover and keep only if strictly shorter!"""
+def full_network_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, target_near, target_detour, bridge_share_budget):
+    """Co-optimize core + branches:
+    1. Allow degree-2 peaks on the full graph to detach long outer double-chords and snap directly onto
+       nearby population corridors or inner core edges (using total network km for bridge_share_budget!).
+    2. Drop structurally redundant edges whose unique covered population costs less to re-cover with short spurs.
+    3. Re-cover any deficit and polish; keep strictly shorter valid network.
+    """
     P = np.asarray(peaks_xy, dtype=float)
     X = np.asarray(people, dtype=float)
     px, py, pop = X[:, 0], X[:, 1], X[:, 2]
     total_pop = float(pop.sum())
     D = cdist(P, P)
     iu, ju = np.triu_indices(n_peaks, 1)
+
+    kt_people = cKDTree(X[:, :2])
+    peak_local_pop = np.array([float(pop[kt_people.query_ball_point(P[i], 2.0)].sum()) for i in range(n_peaks)])
+    med_peak_pop = max(1.0, float(np.median(peak_local_pop)))
+    peak_r = np.hypot(P[:, 0], P[:, 1])
 
     G = nx.Graph()
     for i, xy in enumerate(nodes):
@@ -1741,7 +2563,10 @@ def prune_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, target_near
             G.add_edge(u, v, km=math.hypot(bx - ax, by - ay))
     base_km = total_km(G)
 
-    # Precompute per-edge hits and coverage counts
+    G = detach_ears_to_nearest_track(
+        G, n_peaks, D, iu, ju, target_detour, bridge_share_budget, peak_r, peak_local_pop, med_peak_pop
+    )
+
     hm = {}
     cc = np.zeros(len(X), dtype=np.int32)
     for u, v in G.edges():
@@ -1749,22 +2574,20 @@ def prune_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, target_near
         ax, ay = G.nodes[u]["xy"]
         bx, by = G.nodes[v]["xy"]
         d2, _ = point_to_segment_dist_sq(px, py, ax, ay, bx, by)
-        h = np.flatnonzero(d2 <= 0.992 * 0.992)
+        h = np.flatnonzero(d2 <= COVER_R2)
         hm[key] = h
         cc[h] += 1
 
-    dropped_any = False
     changed = True
     while changed:
         changed = False
-        cand = sorted([(d["km"], u, v) for u, v, d in G.edges(data=True) if d["km"] >= 2.5], reverse=True)
+        cand = sorted([(d["km"], u, v) for u, v, d in G.edges(data=True) if d["km"] >= 2.2], reverse=True)
         for km, u, v in cand:
             key = (min(u, v), max(u, v))
             h = hm[key]
             only_h = h[cc[h] == 1]
             loss = float(pop[only_h].sum() / total_pop)
-            # Only drop if edge length is much larger than typical spur cost (~260 km per 1.0 pop share)
-            if km <= 260.0 * loss + 1.8:
+            if km <= 145.0 * loss + 0.75:
                 continue
             G.remove_edge(u, v)
             if not nx.is_connected(G):
@@ -1774,25 +2597,23 @@ def prune_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, target_near
                 G.add_edge(u, v, km=km)
                 continue
             dm = all_pairs_peak_dist(G, n_peaks)
-            if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour + 0.004:
+            if float((dm[iu, ju] / D[iu, ju]).mean()) <= target_detour + 0.003:
                 cc[h] -= 1
                 del hm[key]
-                dropped_any = True
                 changed = True
                 break
             G.add_edge(u, v, km=km)
 
-    if not dropped_any:
+    if total_km(G) + 0.25 >= base_km:
         return nodes, edges
 
-    # Trim dead degree-0/1 non-peak stubs with no unique pop? Cover handles deficit directly.
-    # Re-index G cleanly before cover_with_corridors_and_spurs (which preserves 0..n_peaks-1)
     nodes2, edges2 = cover_with_corridors_and_spurs(G, n_peaks, people, target_near)
+    nodes2, edges2 = refine_branches(nodes2, edges2, n_peaks, people, target_near, rounds=2, prices=4)
     nodes2, edges2 = unified_merge_and_prune(
         nodes2, edges2, n_peaks, peaks_xy, people, target_near, target_detour, bridge_share_budget
     )
     new_km = sum(math.hypot(nodes2[b][0] - nodes2[a][0], nodes2[b][1] - nodes2[a][1]) for a, b in edges2)
-    if new_km + 0.2 < base_km:
+    if new_km + 0.15 < base_km:
         return nodes2, edges2
     return nodes, edges
 
@@ -1803,20 +2624,25 @@ def solve(city):
     n_peaks = len(peaks)
     target_near, target_detour, bridge_share_budget = adaptive_targets(peaks, people)
     backbones = build_best_backbone(peaks, people, target_near, target_detour, bridge_share_budget)
-    best_km = float("inf")
-    best_nodes, best_edges = None, None
+
+    # Stage 1: Fast greedy cover + tip-retract across candidate backbones (keeps 100% of branches in pure tree forest for MILP!)
+    stage1 = []
     for G in backbones:
         nodes, edges = cover_with_corridors_and_spurs(G, n_peaks, people, target_near)
-        nodes, edges = unified_merge_and_prune(
-            nodes, edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
-        )
-        nodes, edges = prune_relax_and_recover(
-            nodes, edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
-        )
         km = sum(math.hypot(nodes[b][0] - nodes[a][0], nodes[b][1] - nodes[a][1]) for a, b in edges)
-        if km < best_km:
-            best_km = km
-            best_nodes, best_edges = nodes, edges
+        stage1.append((km, nodes, edges))
+    stage1.sort(key=lambda x: x[0])
+
+    # Stage 2: Fast 24-Heading Lattice MILP on full unstitched branch forest -> unified stitch & continuous polish
+    _, raw_nodes, raw_edges = stage1[0]
+    nodes, edges = refine_branches(raw_nodes, raw_edges, n_peaks, people, target_near, rounds=2, prices=5)
+    nodes, edges = unified_merge_and_prune(
+        nodes, edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
+    )
+    best_nodes, best_edges = full_network_relax_and_recover(
+        nodes, edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
+    )
+
     return {
         "nodes": [[round(float(x), 4), round(float(y), 4)] for x, y in best_nodes],
         "links": [[int(a), int(b)] for a, b in best_edges],

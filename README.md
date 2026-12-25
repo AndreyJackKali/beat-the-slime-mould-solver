@@ -1,10 +1,10 @@
-# Beat the Slime Mould — Deterministic Railway Solver (V9)
+# Beat the Slime Mould — Deterministic City-Agnostic Railway Solver (V13)
 
 ## Submission Summary (4 lines)
-59.4 (Berlin 38.8, Seoul 49.4, Madrid 55.3, Vienna 61.6, Warsaw 92.0; 5/5 practice cities beaten; also 3/3 unseen cities beaten via city.py: Prague 48.6, Amsterdam 87.9, Taipei 114.9)
-Competes a 2-opt/Or-opt TSP backbone (planar crossing hubs, overshoot-capped population-aware detour chords, peripheral ear collapse within a conservative bridge budget, and Fermat-Torricelli/Weiszfeld Steiner smoothing) against an ESMT-first backbone, then bends long edges into dense pockets. Covers remaining population to a scale-invariant density target with stride-3 horizontal 3-row corridors (~2.78 km swath per 1 km) plus 2D-polished short-stop spurs, followed by tip retraction and unified stitch-and-prune.
-Dual-backbone competition with planar crossing hubs + overshoot-capped chords and stride-3 horizontal 3-row corridors saved the most track (~70 points below blob.py's 129.5).
-Most likely failure mode is an ultra-dense unseen mega-metro whose real rail network exceeds ~75.5% people_near or achieves mean_detour < 1.385, or a compact city whose real cut_off_share is below 0.024.
+53.9 (Berlin 35.9, Seoul 46.2, Madrid 52.1, Vienna 54.9, Warsaw 80.6; 5/5 practice cities beaten, deterministic; 3/3 unseen WorldPop+OSM holdouts beaten: mean 77.5)
+Competes bounded-time HiGHS MILP 2-ECSS and 2-opt/Or-opt TSP backbones (with planar crossing hubs, overshoot-capped detour chords, peripheral ear collapse, and Weiszfeld Steiner smoothing) under a scale-invariant physical (mst_km, top4, pop/mst_km) topology law. Covers remaining population to a km^2 density target via multi-orientation 24-lattice corridors and 2D-polished spurs, followed by O(1) leaf pruning and cutoff-ball loop stitching.
+Co-optimizing backbone bridge/detour margins via scale-invariant physical urban density and MST-spread laws with bounded-time HiGHS MILP cover/2-ECSS and unified stitch-and-prune saved the most track (~75.6 points below blob.py's 129.5).
+Most likely failure mode is an extreme outlier unseen city whose real rail network exceeds ~76% people_near across discontinuous island geography, achieves mean_detour < 1.37, or has cut_off_share near 0.000.
 
 ## Usage
 `python entry.py city.json network.json` — deterministic, city-agnostic, zero stored maps, zero internet.
