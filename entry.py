@@ -21,7 +21,8 @@ import sys
 import networkx as nx
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
+from scipy.sparse import csc_matrix, csr_matrix
+from scipy.sparse.csgraph import dijkstra as _sp_dijkstra
 from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
@@ -114,44 +115,67 @@ def planarize_crossings(G):
 
 
 def peak_bridge_km(G, n_peaks):
-    bridges = list(nx.bridges(G))
-    if not bridges:
-        return 0.0
-    H = G.copy()
-    H.remove_edges_from(bridges)
-    part = {u: i for i, c in enumerate(nx.connected_components(H)) for u in c}
-    T = nx.Graph()
-    T.add_nodes_from(set(part.values()))
-    held = {i: 0 for i in T}
-    for p in range(n_peaks):
-        held[part[p]] += 1
-    for u, v in bridges:
-        T.add_edge(part[u], part[v], km=G[u][v]["km"])
-    low = 0.0
-    for c in nx.connected_components(T):
-        root = next(iter(c))
-        total = sum(held[i] for i in c)
+    """Total km of bridges whose removal separates counted peaks (iterative lowlink DFS, no copies)."""
+    adj = G._adj
+    disc, low, pc = {}, {}, {}
+    low_km = 0.0
+    t = 0
+    for root in adj:
+        if root in disc:
+            continue
+        disc[root] = low[root] = t
+        t += 1
+        pc[root] = 1 if root < n_peaks else 0
+        order = [root]
+        parent = {root: None}
+        stack = [(root, iter(adj[root]))]
+        while stack:
+            u, it = stack[-1]
+            adv = False
+            for w in it:
+                if w not in disc:
+                    disc[w] = low[w] = t
+                    t += 1
+                    pc[w] = 1 if w < n_peaks else 0
+                    parent[w] = u
+                    order.append(w)
+                    stack.append((w, iter(adj[w])))
+                    adv = True
+                    break
+                elif w != parent[u]:
+                    if disc[w] < low[u]:
+                        low[u] = disc[w]
+            if adv:
+                continue
+            stack.pop()
+            p = parent[u]
+            if p is not None:
+                if low[u] < low[p]:
+                    low[p] = low[u]
+                pc[p] += pc[u]
+        total = pc[root]
         if total <= 1:
             continue
-        order = list(nx.dfs_postorder_nodes(T, root))
-        par = dict((ch, pa) for pa, ch in nx.dfs_edges(T, root))
-        below = {}
         for u in order:
-            below[u] = below.get(u, 0) + held[u]
-            if u in par:
-                below[par[u]] = below.get(par[u], 0) + below[u]
-                if 0 < below[u] < total:
-                    low += T[u][par[u]]["km"]
-    return low
+            p = parent[u]
+            if p is not None and low[u] > disc[p] and 0 < pc[u] < total:
+                low_km += adj[u][p]["km"]
+    return low_km
 
 
 def all_pairs_peak_dist(G, n_peaks):
-    dist_mat = np.zeros((n_peaks, n_peaks), dtype=float)
-    for i in range(n_peaks):
-        d = nx.single_source_dijkstra_path_length(G, i, weight="km")
-        for j in range(n_peaks):
-            dist_mat[i, j] = d[j]
-    return dist_mat
+    nodes = list(G.nodes())
+    idx = {u: k for k, u in enumerate(nodes)}
+    rows, cols, vals = [], [], []
+    for u, v, d in G.edges(data=True):
+        rows.append(idx[u])
+        cols.append(idx[v])
+        vals.append(max(float(d["km"]), 1e-12))
+    m = len(nodes)
+    A = csr_matrix((vals, (rows, cols)), shape=(m, m))
+    src = [idx[i] for i in range(n_peaks)]
+    dm = _sp_dijkstra(A, directed=False, indices=src)
+    return np.ascontiguousarray(dm[:, src], dtype=float)
 
 
 def total_km(G):
