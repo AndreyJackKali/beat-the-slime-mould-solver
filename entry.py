@@ -5804,6 +5804,611 @@ def ear_neck_and_cut_regrow_v25(in_nodes, in_edges, n_peaks, peaks_xy, people, t
     return cur_n, cur_e
 
 
+
+def exact_kkt_polish_v26(in_nodes, in_edges, n_peaks, peaks_xy, people, target_near, max_detour, bridge_share_budget):
+    people_arr = np.asarray(people, dtype=float)
+    cx, cy = people_arr[:, 0].tolist(), people_arr[:, 1].tolist()
+    tot = float(people_arr[:, 2].sum())
+    w = (people_arr[:, 2] / tot).tolist()
+    ncell = len(w)
+    # Match check.py 50m discrete sampling radius safety: 0.9985 guarantees continuous <= 0.9985 -> discrete 50m <= 1.0!
+    R = 0.9985
+    R2 = R * R
+    OFF, NB = 32, 64
+    grid = [[[] for _ in range(NB)] for _ in range(NB)]
+    for i in range(ncell):
+        grid[int(cy[i] + OFF)][int(cx[i] + OFF)].append((cx[i], cy[i], i))
+
+    def seg_xy(ax, ay, bx, by):
+        if ay > by:
+            ax, ay, bx, by = bx, by, ax, ay
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            l2 = 1e-12
+        out = []
+        for iy in range(max(0, int(ay - R + OFF)), min(NB - 1, int(by + R + OFF)) + 1):
+            if dy > 1e-9:
+                t0, t1 = (iy - OFF - R - ay) / dy, (iy - OFF + 1 + R - ay) / dy
+                t0 = 0.0 if t0 < 0.0 else (1.0 if t0 > 1.0 else t0)
+                t1 = 0.0 if t1 < 0.0 else (1.0 if t1 > 1.0 else t1)
+                xa, xb = ax + dx * t0, ax + dx * t1
+            else:
+                xa, xb = ax, bx
+            if xa > xb:
+                xa, xb = xb, xa
+            for cell in grid[iy][max(0, int(xa - R + OFF)) : int(xb + R + OFF) + 1]:
+                for qx, qy, i in cell:
+                    ex, ey = qx - ax, qy - ay
+                    t = (ex * dx + ey * dy) / l2
+                    if t > 0.0:
+                        if t > 1.0:
+                            t = 1.0
+                        ex -= t * dx
+                        ey -= t * dy
+                    if ex * ex + ey * ey <= R2:
+                        out.append(i)
+        return math.sqrt(l2), out
+
+    P = np.asarray(peaks_xy, dtype=float)
+    iu, ju = np.triu_indices(n_peaks, 1)
+    Dinv = 1.0 / cdist(P, P)[iu, ju]
+    mean_inv = float(Dinv.mean())
+    lim = 30.0
+
+    X = [float(p[0]) for p in in_nodes]
+    Y = [float(p[1]) for p in in_nodes]
+    for i in range(n_peaks):
+        X[i], Y[i] = float(peaks_xy[i][0]), float(peaks_xy[i][1])
+    adj = [dict() for _ in X]
+    cnt = [0] * ncell
+
+    def seg(u, v):
+        return seg_xy(X[u], Y[u], X[v], Y[v])
+
+    for u, v in in_edges:
+        if u != v and v not in adj[u]:
+            e = seg(u, v)
+            adj[u][v] = adj[v][u] = e
+            for i in e[1]:
+                cnt[i] += 1
+
+    near = sum(w[i] for i in range(ncell) if cnt[i])
+    length = sum(e[0] for u in range(len(X)) for v, e in adj[u].items() if u < v)
+    sure = [0.0, 0.0]
+    nodes, edges, leaves, core, free = [], [], [], set(), []
+
+    def refresh():
+        nonlocal nodes, edges, leaves, core
+        deg = [len(a) for a in adj]
+        nodes = [u for u in range(n_peaks, len(X)) if deg[u]]
+        edges = [(u, v) for u in range(len(X)) for v in adj[u] if u < v]
+        leaves = [u for u in nodes if deg[u] == 1]
+        gone, stack = set(), leaves[:]
+        while stack:
+            u = stack.pop()
+            gone.add(u)
+            for v in adj[u]:
+                if v not in gone:
+                    deg[v] -= 1
+                    if deg[v] == 1 and v >= n_peaks:
+                        stack.append(v)
+        core = {u for u in range(len(X)) if (u < n_peaks or deg[u] > 0) and u not in gone}
+
+    md_lim, bs_lim = 1e9, 1.0
+
+    def feasible():
+        parent, low, disc, below = {0: -1}, {}, {0: 0}, {}
+        stack = [(0, iter(adj[0]))]
+        low[0], below[0], k, bkm = 0, 1, 1, 0.0
+        while stack:
+            u, it = stack[-1]
+            for v in it:
+                if v not in disc:
+                    disc[v] = low[v] = k
+                    k += 1
+                    parent[v] = u
+                    below[v] = 1 if v < n_peaks else 0
+                    stack.append((v, iter(adj[v])))
+                    break
+                if v != parent[u] and disc[v] < low[u]:
+                    low[u] = disc[v]
+            else:
+                stack.pop()
+                p = parent[u]
+                if p >= 0:
+                    if low[u] < low[p]:
+                        low[p] = low[u]
+                    below[p] += below[u]
+                    if low[u] > disc[p] and 0 < below[u] < n_peaks:
+                        bkm += adj[p][u][0]
+        act_n = n_peaks + sum(1 for q_ in range(n_peaks, len(X)) if adj[q_])
+        if len(disc) < act_n or below[0] < n_peaks or bkm > bs_lim * length:
+            return False
+        g = {u: {v: e[0] for v, e in adj[u].items()} for u in disc}
+        todo = [u for u in g if u >= n_peaks and len(g[u]) < 3]
+        while todo:
+            u = todo.pop()
+            nb = g.get(u)
+            if nb is None or len(nb) > 2:
+                continue
+            del g[u]
+            for v in nb:
+                del g[v][u]
+            if len(nb) == 2:
+                (p, a), (q, b) = nb.items()
+                if a + b < g[p].get(q, 1e18):
+                    g[p][q] = g[q][p] = a + b
+            for v in nb:
+                if v >= n_peaks and len(g[v]) < 3:
+                    todo.append(v)
+        idx = {u: i for i, u in enumerate(sorted(g))}
+        r, c, d = [], [], []
+        for u in idx:
+            for v, e in g[u].items():
+                r.append(idx[u])
+                c.append(idx[v])
+                d.append(e)
+        M = csr_matrix((d, (r, c)), shape=(len(idx), len(idx)))
+        dm = _sp_dijkstra(M, directed=True, indices=range(n_peaks))[:, :n_peaks]
+        det = float((dm[iu, ju] * Dinv).mean())
+        if det > md_lim:
+            return False
+        sure[0], sure[1] = det, bkm
+        return True
+
+    if not feasible():
+        return in_nodes, in_edges
+
+    t_near = min(target_near, near - 1e-8)
+    md_lim = max(max_detour, sure[0] + 1e-9)
+    # CRITICAL: Never let cut_off_share exceed its incoming value, preserving radial bridge safety buffers
+    bs_lim = min(max(bridge_share_budget, sure[1] / length + 1e-9), sure[1] / length + 0.0002)
+
+    def still_feasible(old, new):
+        up = sum(max(0.0, b[2][0] - a[2][0]) for a, b in zip(old, new))
+        det, bkm = sure[0] + up * mean_inv, sure[1] + up
+        if det <= md_lim and bkm <= bs_lim * length:
+            sure[0], sure[1] = det, bkm
+            return True
+        return feasible()
+
+    def connected_0():
+        seen = {0}
+        st = [0]
+        while st:
+            u_ = st.pop()
+            for v_ in adj[u_]:
+                if v_ not in seen:
+                    seen.add(v_)
+                    st.append(v_)
+        act_n = n_peaks + sum(1 for q_ in range(n_peaks, len(X)) if adj[q_])
+        return len(seen) == act_n
+
+    def trial(rem, add, check, moved=None):
+        nonlocal near, length
+        old, new, old_near, old_len = [], [], near, length
+        for u, v in rem:
+            e = adj[u].pop(v)
+            del adj[v][u]
+            old.append((u, v, e))
+            length -= e[0]
+            for i in e[1]:
+                cnt[i] -= 1
+                if not cnt[i]:
+                    near -= w[i]
+        saved_xy = []
+        if moved is not None:
+            mv_list = [moved] if isinstance(moved[0], int) else moved
+            for u, nx_, ny_ in mv_list:
+                saved_xy.append((u, X[u], Y[u]))
+                X[u], Y[u] = nx_, ny_
+        good = True
+        for u, v in add:
+            if u == v or v in adj[u]:
+                good = False
+                break
+            e = seg(u, v)
+            adj[u][v] = adj[v][u] = e
+            new.append((u, v, e))
+            length += e[0]
+            for i in e[1]:
+                if not cnt[i]:
+                    near += w[i]
+                cnt[i] += 1
+        if good:
+            if near < t_near or length >= old_len - 1e-6:
+                good = False
+            else:
+                if check:
+                    good = still_feasible(old, new) if (moved is not None and len(old) == len(new)) else feasible()
+                else:
+                    # Even non-core tree changes reduce total `length`, which slightly increases bkm/length denominator ratio unless checked!
+                    if sure[1] <= bs_lim * length and connected_0():
+                        good = True
+                    else:
+                        good = feasible()
+        if good:
+            return True
+        for u, v, e in new:
+            del adj[u][v]
+            del adj[v][u]
+            for i in e[1]:
+                cnt[i] -= 1
+        for u, ox, oy in saved_xy:
+            X[u], Y[u] = ox, oy
+        for u, v, e in old:
+            adj[u][v] = adj[v][u] = e
+            for i in e[1]:
+                cnt[i] += 1
+        near, length = old_near, old_len
+        return False
+
+    def new_node(x, y):
+        while free:
+            u = free.pop()
+            if u < len(X) and not adj[u]:
+                X[u], Y[u] = x, y
+                return u
+        X.append(x)
+        Y.append(y)
+        adj.append({})
+        return len(X) - 1
+
+    def reap(*us):
+        for u in us:
+            if u is not None and n_peaks <= u < len(X) and not adj[u] and u not in free:
+                free.append(u)
+
+    # Precompute 16-angle fan up to +-86 deg around star descent vector (unlocks boundary-tangent circle sliding!)
+    FAN_ANGLES = [0.0]
+    for deg_a in (18, 36, 52, 66, 76, 83, 87):
+        rad = math.radians(deg_a)
+        FAN_ANGLES.append(rad)
+        FAN_ANGLES.append(-rad)
+    FAN_CS = [(math.cos(a), math.sin(a)) for a in FAN_ANGLES]
+    ANG19 = (0.0, 0.04, -0.04, 0.09, -0.09, 0.16, -0.16, 0.25, -0.25, 0.36, -0.36, 0.50, -0.50, 0.66, -0.66, 0.85, -0.85, 1.05, -1.05)
+
+    for _round in range(5):
+        start_round_len = length
+
+        # Op 0: 120-deg Fermat-Torricelli Steiner fork zipping across ALL nodes (including peaks) after boundary slides
+        refresh()
+        for u in [q for q in range(len(X)) if len(adj[q]) >= 2]:
+            nb_u = list(adj[u])
+            if len(nb_u) < 2:
+                continue
+            ux0, uy0 = X[u], Y[u]
+            best_pair, best_gain, best_pt = None, 0.008, None
+            for ia in range(len(nb_u)):
+                a = nb_u[ia]
+                if a not in adj[u] or adj[u][a][0] < 0.18:
+                    continue
+                la = adj[u][a][0]
+                ax0, ay0 = X[a], Y[a]
+                for ib in range(ia + 1, len(nb_u)):
+                    b = nb_u[ib]
+                    if b not in adj[u] or adj[u][b][0] < 0.18:
+                        continue
+                    lb = adj[u][b][0]
+                    bx0_, by0_ = X[b], Y[b]
+                    cos_ab = ((ax0 - ux0) * (bx0_ - ux0) + (ay0 - uy0) * (by0_ - uy0)) / (la * lb + 1e-12)
+                    if cos_ab < -0.38:
+                        continue
+                    sx, sy = (ux0 + ax0 + bx0_) / 3.0, (uy0 + ay0 + by0_) / 3.0
+                    for _w in range(14):
+                        du = max(math.hypot(ux0 - sx, uy0 - sy), 1e-5)
+                        da = max(math.hypot(ax0 - sx, ay0 - sy), 1e-5)
+                        db = max(math.hypot(bx0_ - sx, by0_ - sy), 1e-5)
+                        wu, wa, wb = 1.0 / du, 1.0 / da, 1.0 / db
+                        ws = wu + wa + wb
+                        sx, sy = (wu * ux0 + wa * ax0 + wb * bx0_) / ws, (wu * uy0 + wa * ay0 + wb * by0_) / ws
+                    gain = (la + lb) - (math.hypot(ux0 - sx, uy0 - sy) + math.hypot(ax0 - sx, ay0 - sy) + math.hypot(bx0_ - sx, by0_ - sy))
+                    if gain > best_gain:
+                        best_gain, best_pair, best_pt = gain, (a, b), (sx, sy)
+            if best_pair is not None:
+                a, b = best_pair
+                sx, sy = best_pt
+                old_ab = adj[u][a][0] + adj[u][b][0]
+                for alpha in (1.0, 0.75, 0.50, 0.25):
+                    zx, zy = round(ux0 + alpha * (sx - ux0), 4), round(uy0 + alpha * (sy - uy0), 4)
+                    if min(math.hypot(zx - X[q], zy - Y[q]) for q in (u, a, b)) < 0.02:
+                        continue
+                    if math.hypot(ux0 - zx, uy0 - zy) + math.hypot(X[a] - zx, Y[a] - zy) + math.hypot(X[b] - zx, Y[b] - zy) >= old_ab - 1e-4:
+                        continue
+                    sn = new_node(zx, zy)
+                    if trial([(u, a), (u, b)], [(u, sn), (sn, a), (sn, b)], True):
+                        refresh()
+                        break
+                    reap(sn)
+
+        # Op 1: 2-edge and 3-edge degree-2 polygonal bend collapse & single-bend replacement
+        refresh()
+        deg2_set = {u for u in nodes if len(adj[u]) == 2}
+        visited_d2 = set()
+        for u in sorted(deg2_set):
+            if u in visited_d2 or len(adj[u]) != 2:
+                continue
+            # Walk maximal degree-2 non-peak chain
+            nbs = list(adj[u])
+            p, cur = nbs[0], u
+            left = [u]
+            while p in deg2_set and p != nbs[1] and p not in left:
+                nxt_l = [x for x in adj[p] if x != cur]
+                if not nxt_l:
+                    break
+                left.append(p)
+                cur, p = p, nxt_l[0]
+            left.reverse()
+            q, cur = nbs[1], u
+            right = []
+            while q in deg2_set and q != p and q not in left and q not in right:
+                nxt_r = [x for x in adj[q] if x != cur]
+                if not nxt_r:
+                    break
+                right.append(q)
+                cur, q = q, nxt_r[0]
+            chain = [p] + left + right + [q]
+            for z in chain[1:-1]:
+                visited_d2.add(z)
+            if p == q or len(chain) < 4:
+                continue
+            # Try collapsing consecutive triples (a, u1, u2, b) -> (a, b) or (a, m, b)
+            for idx_s in range(len(chain) - 3):
+                a, u1, u2, b = chain[idx_s], chain[idx_s + 1], chain[idx_s + 2], chain[idx_s + 3]
+                if u1 not in adj[a] or u2 not in adj[u1] or b not in adj[u2]:
+                    continue
+                in_c = (u1 in core) or (u2 in core)
+                rem3 = [(a, u1), (u1, u2), (u2, b)]
+                if b not in adj[a] and trial(rem3, [(a, b)], in_c):
+                    reap(u1, u2)
+                    refresh()
+                    break
+                # Try optimal single intermediate bend m replacing (u1, u2)
+                for wx, wy in (
+                    (0.5 * (X[u1] + X[u2]), 0.5 * (Y[u1] + Y[u2])),
+                    (0.35 * X[u1] + 0.65 * X[u2], 0.35 * Y[u1] + 0.65 * Y[u2]),
+                    (0.65 * X[u1] + 0.35 * X[u2], 0.65 * Y[u1] + 0.35 * Y[u2]),
+                ):
+                    rx, ry = round(wx, 4), round(wy, 4)
+                    old3 = adj[a][u1][0] + adj[u1][u2][0] + adj[u2][b][0]
+                    if math.hypot(rx - X[a], ry - Y[a]) + math.hypot(X[b] - rx, Y[b] - ry) < old3 - 1e-4:
+                        mn = new_node(rx, ry)
+                        if trial(rem3, [(a, mn), (mn, b)], in_c):
+                            reap(u1, u2)
+                            refresh()
+                            break
+                        reap(mn)
+
+        # Op 2: Leaf-pair Y-fork & shared-disk merge (two nearby degree-1 leaves merged into 1 leaf or 1 Steiner Y-fork!)
+        refresh()
+        cur_leaves = [u for u in leaves if len(adj[u]) == 1]
+        for i1 in range(len(cur_leaves)):
+            u1 = cur_leaves[i1]
+            if len(adj[u1]) != 1:
+                continue
+            b1 = next(iter(adj[u1]))
+            for i2 in range(i1 + 1, len(cur_leaves)):
+                u2 = cur_leaves[i2]
+                if len(adj[u2]) != 1:
+                    continue
+                if abs(X[u1] - X[u2]) > 2.35 or abs(Y[u1] - Y[u2]) > 2.35:
+                    continue
+                d12 = math.hypot(X[u1] - X[u2], Y[u1] - Y[u2])
+                if d12 > 2.35:
+                    continue
+                b2 = next(iter(adj[u2]))
+                # Candidate A: if d12 < 1.85, replace BOTH spurs with ONE spur to midpoint/weighted tip from b1 or b2!
+                if d12 < 1.85:
+                    merged = False
+                    for t_w in (0.5, 0.35, 0.65):
+                        mx, my = round(X[u1] + t_w * (X[u2] - X[u1]), 4), round(Y[u1] + t_w * (Y[u2] - Y[u1]), 4)
+                        for base_b, other_b in ((b1, b2), (b2, b1)):
+                            if base_b == other_b:
+                                rem_m = [(b1, u1), (b2, u2)]
+                                mn = new_node(mx, my)
+                                if trial(rem_m, [(base_b, mn)], False):
+                                    reap(u1, u2)
+                                    refresh()
+                                    merged = True
+                                    break
+                                reap(mn)
+                            else:
+                                rem_m, add_m = [(b1, u1), (b2, u2)], []
+                                if other_b >= n_peaks and len(adj[other_b]) == 3:
+                                    p_, q_ = [v for v in adj[other_b] if v != (u2 if other_b == b2 else u1)]
+                                    if q_ not in adj[p_] and p_ != base_b and q_ != base_b:
+                                        rem_m += [(other_b, p_), (other_b, q_)]
+                                        add_m.append((p_, q_))
+                                mn = new_node(mx, my)
+                                add_m.append((base_b, mn))
+                                if trial(rem_m, add_m, (other_b in core and len(rem_m) > 2)):
+                                    reap(u1, u2, other_b)
+                                    refresh()
+                                    merged = True
+                                    break
+                                reap(mn)
+                        if merged:
+                            break
+                    if merged:
+                        break
+                # Candidate B: Y-fork from b1 (or b2) to both u1 and u2 when b1 != b2
+                if b1 != b2 and len(adj[u1]) == 1 and len(adj[u2]) == 1:
+                    for base_b, keep_u, move_u, drop_b in ((b1, u1, u2, b2), (b2, u2, u1, b1)):
+                        sx, sy = (X[base_b] + X[keep_u] + X[move_u]) / 3.0, (Y[base_b] + Y[keep_u] + Y[move_u]) / 3.0
+                        for _w in range(12):
+                            d0 = max(math.hypot(X[base_b] - sx, Y[base_b] - sy), 1e-5)
+                            d1 = max(math.hypot(X[keep_u] - sx, Y[keep_u] - sy), 1e-5)
+                            d2 = max(math.hypot(X[move_u] - sx, Y[move_u] - sy), 1e-5)
+                            w0, w1, w2 = 1.0 / d0, 1.0 / d1, 1.0 / d2
+                            ws = w0 + w1 + w2
+                            sx = (w0 * X[base_b] + w1 * X[keep_u] + w2 * X[move_u]) / ws
+                            sy = (w0 * Y[base_b] + w1 * Y[keep_u] + w2 * Y[move_u]) / ws
+                        rx, ry = round(sx, 4), round(sy, 4)
+                        old_two = adj[b1][u1][0] + adj[b2][u2][0]
+                        new_y = math.hypot(X[base_b] - rx, Y[base_b] - ry) + math.hypot(X[keep_u] - rx, Y[keep_u] - ry) + math.hypot(X[move_u] - rx, Y[move_u] - ry)
+                        if new_y < old_two - 0.01:
+                            rem_y, add_y = [(b1, u1), (b2, u2)], []
+                            if drop_b >= n_peaks and len(adj[drop_b]) == 3:
+                                p_, q_ = [v for v in adj[drop_b] if v != move_u]
+                                if q_ not in adj[p_]:
+                                    rem_y += [(drop_b, p_), (drop_b, q_)]
+                                    add_y.append((p_, q_))
+                            sn = new_node(rx, ry)
+                            add_y += [(base_b, sn), (sn, keep_u), (sn, move_u)]
+                            if trial(rem_y, add_y, (drop_b in core and len(rem_y) > 2)):
+                                reap(drop_b)
+                                refresh()
+                                break
+                            reap(sn)
+
+        # Op 3: 15-angle boundary-tangent circle sliding + Weiszfeld + joint 2-node Steiner edge relaxation
+        refresh()
+        for u in list(nodes):
+            if len(adj[u]) < 2:
+                continue
+            in_c = u in core
+            nb_v = list(adj[u].keys())
+            nb = [(u, v) for v in nb_v]
+            if len(nb_v) == 2:
+                p, q = nb_v
+                if q not in adj[p] and trial([(u, p), (u, q)], [(p, q)], in_c):
+                    reap(u)
+                    refresh()
+                    continue
+            if len(nb_v) >= 3:
+                sx, sy = X[u], Y[u]
+                pnb = [(X[v], Y[v]) for v in nb_v]
+                for _w in range(14):
+                    ws, wx, wy = 0.0, 0.0, 0.0
+                    for vx, vy in pnb:
+                        dv = max(math.hypot(vx - sx, vy - sy), 1e-5)
+                        iv = 1.0 / dv
+                        ws += iv
+                        wx += iv * vx
+                        wy += iv * vy
+                    sx, sy = wx / ws, wy / ws
+                ux0, uy0 = X[u], Y[u]
+                cur_star = sum(adj[u][v][0] for v in nb_v)
+                for lam in (1.0, 0.7, 0.45, 0.25, 0.10):
+                    nx_, ny_ = round(ux0 + lam * (sx - ux0), 4), round(uy0 + lam * (sy - uy0), 4)
+                    if (nx_ != X[u] or ny_ != Y[u]) and abs(nx_) <= lim and abs(ny_) <= lim:
+                        if sum(math.hypot(X[v] - nx_, Y[v] - ny_) for v in nb_v) < cur_star - 1e-5:
+                            if trial(nb, nb, in_c, (u, nx_, ny_)):
+                                break
+            # 15-angle fan up to +-87 deg around unconstrained star gradient!
+            for st in (0.14, 0.065, 0.030, 0.014, 0.006, 0.0025):
+                for _sub in range(3):
+                    gx = sum((X[v] - X[u]) / max(adj[u][v][0], 1e-6) for v in nb_v)
+                    gy = sum((Y[v] - Y[u]) / max(adj[u][v][0], 1e-6) for v in nb_v)
+                    gn = math.hypot(gx, gy)
+                    if gn <= 1e-5:
+                        break
+                    gx /= gn
+                    gy /= gn
+                    cur_star = sum(adj[u][v][0] for v in nb_v)
+                    moved_any = False
+                    for ca, sa in FAN_CS:
+                        dx_d, dy_d = ca * gx - sa * gy, sa * gx + ca * gy
+                        nx_, ny_ = round(X[u] + st * dx_d, 4), round(Y[u] + st * dy_d, 4)
+                        if (nx_ != X[u] or ny_ != Y[u]) and abs(nx_) <= lim and abs(ny_) <= lim:
+                            if sum(math.hypot(X[v] - nx_, Y[v] - ny_) for v in nb_v) < cur_star - 1e-5:
+                                if trial(nb, nb, in_c, (u, nx_, ny_)):
+                                    moved_any = True
+                                    break
+                    if not moved_any:
+                        break
+
+        # Op 4: Joint 2-endpoint Steiner/elbow edge shift (unlocks coupled Steiner trees & parallel segment shifts!)
+        refresh()
+        for u, v in list(edges):
+            if u < n_peaks or v < n_peaks or v not in adj[u]:
+                continue
+            in_c = (u in core) or (v in core)
+            star_uv = list({(a, b) if a < b else (b, a) for a in (u, v) for b in adj[a]})
+            # Compute combined gradient for translating (u, v) together OR contracting toward each other
+            ext_u = [q for q in adj[u] if q != v]
+            ext_v = [q for q in adj[v] if q != u]
+            gux = sum((X[q] - X[u]) / max(adj[u][q][0], 1e-6) for q in ext_u)
+            guy = sum((Y[q] - Y[u]) / max(adj[u][q][0], 1e-6) for q in ext_u)
+            gvx = sum((X[q] - X[v]) / max(adj[v][q][0], 1e-6) for q in ext_v)
+            gvy = sum((Y[q] - Y[v]) / max(adj[v][q][0], 1e-6) for q in ext_v)
+            tx, ty = gux + gvx, guy + gvy
+            tn_ = math.hypot(tx, ty)
+            if tn_ > 1e-5:
+                tx /= tn_
+                ty /= tn_
+                for st in (0.08, 0.035, 0.015, 0.005):
+                    for ca, sa in FAN_CS[:9]:
+                        dx_d, dy_d = ca * tx - sa * ty, sa * tx + ca * ty
+                        ux1, uy1 = round(X[u] + st * dx_d, 4), round(Y[u] + st * dy_d, 4)
+                        vx1, vy1 = round(X[v] + st * dx_d, 4), round(Y[v] + st * dy_d, 4)
+                        if max(abs(ux1), abs(uy1), abs(vx1), abs(vy1)) <= lim:
+                            if trial(star_uv, star_uv, in_c, [(u, ux1, uy1), (v, vx1, vy1)]):
+                                break
+
+        # Op 5: Wide-angle (19-angle up to +-60 deg) leaf-tip retraction + base sliding along parent trunk!
+        refresh()
+        for u in list(leaves):
+            if u >= len(adj) or len(adj[u]) != 1:
+                continue
+            b = next(iter(adj[u]))
+            rem, add = [(b, u)], []
+            if b >= n_peaks and len(adj[b]) == 3:
+                p, q = [v for v in adj[b] if v != u]
+                if q not in adj[p]:
+                    rem += [(b, p), (b, q)]
+                    add.append((p, q))
+            if trial(rem, add, (b in core)):
+                reap(u, b)
+                refresh()
+                continue
+            ux0, uy0, bx0, by0 = X[u], Y[u], X[b], Y[b]
+            old_L = math.hypot(ux0 - bx0, uy0 - by0)
+            if old_L < 0.025:
+                continue
+            base_th = math.atan2(uy0 - by0, ux0 - bx0)
+            lo, hi = 0.015, old_L
+            for _bs in range(11):
+                mid = 0.5 * (lo + hi)
+                mx, my = round(bx0 + math.cos(base_th) * mid, 4), round(by0 + math.sin(base_th) * mid, 4)
+                if (mx != X[u] or my != Y[u]) and math.hypot(mx - bx0, my - by0) < adj[b][u][0] - 1e-5:
+                    if trial([(b, u)], [(b, u)], False, (u, mx, my)):
+                        hi = mid
+                        continue
+                lo = mid
+            cur_L = math.hypot(X[u] - bx0, Y[u] - by0)
+            for dth in ANG19[1:]:
+                th = base_th + dth
+                test_L = cur_L - 0.005
+                if test_L < 0.02:
+                    break
+                tx, ty = round(bx0 + math.cos(th) * test_L, 4), round(by0 + math.sin(th) * test_L, 4)
+                if abs(tx) <= lim and abs(ty) <= lim and trial([(b, u)], [(b, u)], False, (u, tx, ty)):
+                    lo2, hi2 = 0.015, test_L
+                    for _bs in range(9):
+                        mid2 = 0.5 * (lo2 + hi2)
+                        mx2, my2 = round(bx0 + math.cos(th) * mid2, 4), round(by0 + math.sin(th) * mid2, 4)
+                        if (mx2 != X[u] or my2 != Y[u]) and math.hypot(mx2 - bx0, my2 - by0) < adj[b][u][0] - 1e-5:
+                            if trial([(b, u)], [(b, u)], False, (u, mx2, my2)):
+                                hi2 = mid2
+                                continue
+                        lo2 = mid2
+                    cur_L = math.hypot(X[u] - bx0, Y[u] - by0)
+
+        if start_round_len - length < 0.005:
+            break
+
+    refresh()
+    keep = sorted(set(range(n_peaks)) | {u for e in edges for u in e})
+    remap = {u: i for i, u in enumerate(keep)}
+    out_n = [[round(X[u], 4), round(Y[u], 4)] for u in keep]
+    out_e = [(remap[u], remap[v]) for u, v in edges]
+    out_n, out_e = planarize_net(out_n, out_e, n_peaks)
+    out_n, out_e = _keep_comp0(out_n, out_e, n_peaks)
+    return out_n, out_e
+
+
 def solve(city):
     peaks = city["peaks"]
     people = city["people"]
@@ -5854,6 +6459,9 @@ def solve(city):
             v25_nodes, v25_edges, v25_nodes, v25_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget, alt_cand=None
         )
         best_nodes, best_edges = _keep_comp0(best_nodes, best_edges, n_peaks)
+    best_nodes, best_edges = exact_kkt_polish_v26(
+        best_nodes, best_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
+    )
     return {
         "nodes": [[round(float(x), 4), round(float(y), 4)] for x, y in best_nodes],
         "links": [[int(a), int(b)] for a, b in best_edges],
