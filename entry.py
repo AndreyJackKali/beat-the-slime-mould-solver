@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Beat the slime mould — V24 Clean-Room Solver (Feeder-Safe 2-Core Subdivided-Chain Ear-Swap + Radius-Consistent Target Alignment + Smooth Regional Plain Calibration + Fast O(V)-Connectedness Multi-Seed Polish):
+"""Beat the slime mould — V25 Clean-Room Solver (1-for-1 Ear-Neck Loop Contraction + Subdivided Cycle-Chord Cut-and-Regrow + Smooth Polycentric/Regional Density Calibration + Multi-Seed T=0 Polish):
 Multi-Backbone (TSP / ESMT / 2-ECSS MILP) + 2-EC Cycle-Detachment Perpendicular Spurs
 + Column-Generation Lattice MILP Branch Set-Cover + Dogleg/Joint-Weiszfeld Polish.
 
@@ -224,13 +224,13 @@ def adaptive_targets(peaks_xy, people):
     #    while gently relaxing sprawling regional plains (mst_km > 246 & low pop/MST-km).
     if s_d2300 < 0.625:
         sprawl_low = max(0.0, min(1.0, (mst_km - 246.0) / 11.0)) * max(0.0, min(1.0, (16500.0 - pop_per_mst) / 6500.0))
-        floor_low = 0.606 - 0.114 * sprawl_low
-        cap_low = max(floor_low, 0.93 * s_d2300 + 0.030 - 0.114 * sprawl_low)
+        floor_low = 0.606 - 0.123 * sprawl_low
+        cap_low = max(floor_low, 0.93 * s_d2300 + 0.030 - 0.123 * sprawl_low)
         target_near = min(base_near, cap_low)
     else:
         med_gap = max(0.0, min(1.0, (0.825 - s_d2300) / 0.16))
         poly_disp = max(0.0, min(1.0, (0.44 - r10) / 0.095))
-        med_relief = 0.031 * med_gap + 0.046 * med_gap * poly_disp
+        med_relief = 0.038 * med_gap + 0.082 * med_gap * poly_disp
         target_near = max(0.606, base_near - med_relief)
 
     # Physical commuter-rail topology law: compact cores / megacities build dense 2-EC loops (~2.6-3.0% bridges);
@@ -5448,6 +5448,362 @@ def _keep_comp0(net_nodes, net_edges, n_peaks):
     return c_nodes, c_edges
 
 
+def ear_neck_and_cut_regrow_v25(in_nodes, in_edges, n_peaks, peaks_xy, people, target_near, max_detour, bridge_share_budget):
+    """V25 Topological Loop Contraction & Subdivided Cycle-Chord Cut-and-Regrow:
+    1) 1-for-1 Ear-Neck Contraction: cuts long outer loop chains (ckm >= 4.0 km) that separate an ear block
+       and re-closes the 2-core across a shorter inner neck chord (ue, um) while regrowing micro-feeders;
+    2) Subdivided Cycle-Chord Cut-and-Regrow: opens multi-segment degree-2 cycle chains (skm >= 1.2 km) whose
+       removal keeps detour & bridge-share inside safe budgets, stripping dead stubs and regrowing perpendicular
+       micro-feeders strictly when net track km drops by >= 0.30 km."""
+    people_arr = np.asarray(people, dtype=float)
+    px, py, pop = people_arr[:, 0], people_arr[:, 1], people_arr[:, 2]
+    tot = float(pop.sum())
+    cx_l, cy_l, w_l = px.tolist(), py.tolist(), (pop / tot).tolist()
+    ncell = len(w_l)
+    P = np.asarray(peaks_xy, dtype=float)
+    D_peaks = cdist(P, P)
+    iu, ju = np.triu_indices(n_peaks, 1)
+
+    OFF, NB = 32, 64
+    R = COVER_R
+    R2 = R * R
+    grid = [[[] for _ in range(NB)] for _ in range(NB)]
+    for ii in range(ncell):
+        grid[int(cy_l[ii] + OFF)][int(cx_l[ii] + OFF)].append((cx_l[ii], cy_l[ii], ii))
+
+    def seg_xy(ax, ay, bx, by):
+        if ay > by:
+            ax, ay, bx, by = bx, by, ax, ay
+        dx, dy = bx - ax, by - ay
+        l2 = max(dx * dx + dy * dy, 1e-12)
+        out = []
+        y0 = max(0, int(ay - R + OFF))
+        y1 = min(NB - 1, int(by + R + OFF))
+        for iy in range(y0, y1 + 1):
+            if dy > 1e-9:
+                t0 = max(0.0, min(1.0, (iy - OFF - R - ay) / dy))
+                t1 = max(0.0, min(1.0, (iy - OFF + 1 + R - ay) / dy))
+                xa, xb = ax + dx * t0, ax + dx * t1
+            else:
+                xa, xb = ax, bx
+            if xa > xb:
+                xa, xb = xb, xa
+            row = grid[iy]
+            for ix in range(max(0, int(xa - R + OFF)), min(NB, int(xb + R + OFF) + 1)):
+                for qx, qy, ii in row[ix]:
+                    ex, ey = qx - ax, qy - ay
+                    t = (ex * dx + ey * dy) / l2
+                    if t > 0.0:
+                        if t > 1.0:
+                            t = 1.0
+                        ex -= t * dx
+                        ey -= t * dy
+                    if ex * ex + ey * ey <= R2:
+                        out.append(ii)
+        return math.sqrt(l2), out
+
+    pool = sorted(range(ncell), key=lambda i: -w_l[i])[:min(2600, ncell)]
+    DIRS = ((0.994, 0.0), (0.86, 0.48), (0.86, -0.48), (0.54, 0.83), (0.54, -0.83), (0.25, 0.0))
+
+    def eval_full(nds, eds):
+        G = nx.Graph()
+        for i, p in enumerate(nds):
+            G.add_node(i, xy=(float(p[0]), float(p[1])))
+        for a, b in eds:
+            if a != b:
+                G.add_edge(int(a), int(b), km=math.hypot(nds[b][0] - nds[a][0], nds[b][1] - nds[a][1]))
+        if not nx.is_connected(G):
+            return None
+        km = total_km(G)
+        bkm = peak_bridge_km(G, n_peaks)
+        dm = all_pairs_peak_dist(G, n_peaks)
+        det = float((dm[iu, ju] / D_peaks[iu, ju]).mean())
+        cnt = [0] * ncell
+        for u, v in G.edges():
+            _, cl = seg_xy(nds[u][0], nds[u][1], nds[v][0], nds[v][1])
+            for ii in cl:
+                cnt[ii] += 1
+        near = sum(w_l[ii] for ii in range(ncell) if cnt[ii])
+        return G, km, near, det, bkm
+
+    def strip_and_regrow(nds, eds, t_near, max_add_km):
+        X = [float(p[0]) for p in nds]
+        Y = [float(p[1]) for p in nds]
+        ed_list = [(int(a), int(b)) for a, b in eds if a != b]
+        cnt = [0] * ncell
+        e_cl = []
+        deg = [0] * len(X)
+        for u, v in ed_list:
+            L, cl = seg_xy(X[u], Y[u], X[v], Y[v])
+            e_cl.append((L, cl))
+            deg[u] += 1
+            deg[v] += 1
+            for ii in cl:
+                cnt[ii] += 1
+        near = sum(w_l[ii] for ii in range(ncell) if cnt[ii])
+        act = [True] * len(ed_list)
+        for _ in range(8):
+            ch = False
+            for j, (u, v) in enumerate(ed_list):
+                if not act[j]:
+                    continue
+                if not ((u >= n_peaks and deg[u] == 1) or (v >= n_peaks and deg[v] == 1)):
+                    continue
+                L, cl = e_cl[j]
+                loss = sum(w_l[ii] for ii in cl if cnt[ii] == 1)
+                if loss == 0.0 or (near - loss >= t_near and L > 220.0 * loss):
+                    act[j] = False
+                    deg[u] -= 1
+                    deg[v] -= 1
+                    near -= loss
+                    for ii in cl:
+                        cnt[ii] -= 1
+                    ch = True
+            if not ch:
+                break
+        ed_list = [ed_list[j] for j in range(len(ed_list)) if act[j]]
+        added_km = 0.0
+        if near < t_near:
+            dist_sq = [1e9] * ncell
+            proj_x = [0.0] * ncell
+            proj_y = [0.0] * ncell
+            proj_e = [-1] * ncell
+            for _it in range(85):
+                if near >= t_near or added_km >= max_add_km:
+                    break
+                ne = len(ed_list)
+                best_q, best_mv = 0.0, None
+                for k in pool:
+                    if cnt[k]:
+                        continue
+                    ux, uy = cx_l[k], cy_l[k]
+                    r2 = dist_sq[k]
+                    start_j = 0 if r2 >= 1e8 else max(0, ne - 2)
+                    for j in range(start_j, ne):
+                        a, b = ed_list[j]
+                        ax, ay = X[a], Y[a]
+                        dx, dy = X[b] - ax, Y[b] - ay
+                        h = max(0.0, min(1.0, ((ux - ax) * dx + (uy - ay) * dy) / (dx * dx + dy * dy + 1e-18)))
+                        tx, ty = ax + h * dx, ay + h * dy
+                        z = (ux - tx) ** 2 + (uy - ty) ** 2
+                        if z < r2:
+                            r2 = z
+                            proj_x[k], proj_y[k], proj_e[k] = tx, ty, j
+                    dist_sq[k] = r2
+                    d = math.sqrt(r2)
+                    if d < 0.992 or d > 4.4:
+                        continue
+                    mx, my = proj_x[k], proj_y[k]
+                    dirx, diry = (ux - mx) / d, (uy - my) / d
+                    for back, side in DIRS:
+                        ex, ey = ux - back * dirx + side * diry, uy - back * diry - side * dirx
+                        if abs(ex) > 30.0 or abs(ey) > 30.0:
+                            continue
+                        span, cl = seg_xy(mx, my, ex, ey)
+                        if added_km + span >= max_add_km:
+                            continue
+                        gain = sum(w_l[ci] for ci in cl if not cnt[ci])
+                        q = gain / (span + 0.045)
+                        if q > best_q:
+                            best_q, best_mv = q, (proj_e[k], mx, my, ex, ey, span)
+                if best_mv is None:
+                    break
+                ej, mx, my, ex, ey, span = best_mv
+                a, b = ed_list[ej]
+                if math.hypot(mx - X[a], my - Y[a]) < 0.015:
+                    sn = a
+                elif math.hypot(mx - X[b], my - Y[b]) < 0.015:
+                    sn = b
+                else:
+                    sn = len(X)
+                    X.append(mx)
+                    Y.append(my)
+                    ed_list[ej] = (a, sn)
+                    ed_list.append((sn, b))
+                    for k in pool:
+                        if proj_e[k] == ej:
+                            dist_sq[k] = 1e9
+                tip = len(X)
+                X.append(ex)
+                Y.append(ey)
+                ed_list.append((sn, tip))
+                added_km += span
+                _, cl_act = seg_xy(X[sn], Y[sn], ex, ey)
+                for ci in cl_act:
+                    if not cnt[ci]:
+                        near += w_l[ci]
+                    cnt[ci] += 1
+        return _keep_comp0([[X[i], Y[i]] for i in range(len(X))], ed_list, n_peaks), near
+
+    cur_n, cur_e = _keep_comp0(in_nodes, in_edges, n_peaks)
+    ev0 = eval_full(cur_n, cur_e)
+    if ev0 is None:
+        return cur_n, cur_e
+    _, cur_km, near0, det0, bkm0 = ev0
+    t_near = min(target_near, near0 - 1e-8)
+    md_lim = max(max_detour, det0 + 1e-8)
+    bs_lim = max(bridge_share_budget, bkm0 / cur_km + 1e-8)
+
+    # Pass A: 1-for-1 Ear-Neck Loop Contraction
+    for _pass in range(5):
+        ev = eval_full(cur_n, cur_e)
+        if ev is None:
+            break
+        G, cur_km, _, _, _ = ev
+        old_bridges = set((min(u, v), max(u, v)) for u, v in nx.bridges(G))
+        hubs = {u for u in G if G.degree(u) != 2 or u < n_peaks}
+        seen_e = set()
+        chains = []
+        for h in sorted(hubs):
+            for nb in sorted(G[h]):
+                ek = (min(h, nb), max(h, nb))
+                if ek in seen_e or ek in old_bridges:
+                    continue
+                path = [h, nb]
+                seen_e.add(ek)
+                prev, cur = h, nb
+                while cur not in hubs:
+                    nxt = [x for x in G[cur] if x != prev][0]
+                    seen_e.add((min(cur, nxt), max(cur, nxt)))
+                    path.append(nxt)
+                    prev, cur = cur, nxt
+                ckm = sum(G[path[k]][path[k + 1]]["km"] for k in range(len(path) - 1))
+                if ckm >= 4.0:
+                    chains.append((ckm, path))
+        chains.sort(key=lambda x: x[0], reverse=True)
+        accepted = False
+        xy_arr = np.asarray(cur_n, dtype=float)
+        for ckm, path in chains[:14]:
+            rem_set = {(min(path[k], path[k + 1]), max(path[k], path[k + 1])) for k in range(len(path) - 1)}
+            H = G.copy()
+            H.remove_edges_from(list(rem_set))
+            c0 = nx.node_connected_component(H, 0)
+            if any(p_i not in c0 for p_i in range(n_peaks)):
+                continue
+            H = H.subgraph(c0).copy()
+            new_bridges = [e for e in nx.bridges(H) if (min(e[0], e[1]), max(e[0], e[1])) not in old_bridges]
+            if not new_bridges:
+                continue
+            H_nb = H.copy()
+            H_nb.remove_edges_from(new_bridges)
+            comps = [c for c in nx.connected_components(H_nb) if any(u < n_peaks for u in c)]
+            if len(comps) < 2:
+                continue
+            comps.sort(key=lambda c: sum(1 for u in c if u < n_peaks), reverse=True)
+            main_c = sorted(comps[0])
+            ear_c = sorted(set().union(*comps[1:]))
+            if not ear_c:
+                continue
+            D_me = cdist(xy_arr[ear_c], xy_arr[main_c])
+            flat_idx = np.argsort(D_me.ravel())[:16]
+            ties_tried = 0
+            base_edges = [(u, v) for u, v in cur_e if (min(u, v), max(u, v)) not in rem_set]
+            for f_i in flat_idx:
+                ie, im = divmod(int(f_i), len(main_c))
+                ue, um = ear_c[ie], main_c[im]
+                tie_km = float(D_me[ie, im])
+                if tie_km >= ckm - 0.8 or tie_km < 0.05 or H.has_edge(ue, um):
+                    continue
+                ties_tried += 1
+                if ties_tried > 6:
+                    break
+                Ht = H.copy()
+                Ht.add_edge(ue, um, km=tie_km)
+                if peak_bridge_km(Ht, n_peaks) > bs_lim * total_km(Ht) + 0.5:
+                    continue
+                dm_t = all_pairs_peak_dist(Ht, n_peaks)
+                if float((dm_t[iu, ju] / D_peaks[iu, ju]).mean()) > md_lim + 1e-8:
+                    continue
+                (rg_n, rg_e), rg_near = strip_and_regrow(cur_n, base_edges + [(ue, um)], t_near, max_add_km=max(0.0, ckm - tie_km - 0.35))
+                if rg_near < t_near - 1e-8:
+                    continue
+                rg_n, rg_e = planarize_net(rg_n, rg_e, n_peaks)
+                ev_rg = eval_full(rg_n, rg_e)
+                if ev_rg is not None:
+                    _, n_km, n_near, n_det, n_bkm = ev_rg
+                    if n_km < cur_km - 0.30 and n_near >= t_near - 1e-8 and n_det <= md_lim + 1e-8 and n_bkm <= bs_lim * n_km + 1e-8:
+                        cur_n, cur_e = rg_n, rg_e
+                        accepted = True
+                        break
+            if accepted:
+                break
+        if not accepted:
+            break
+
+    # Pass B: Subdivided Cycle-Chord Cut-and-Regrow
+    for _pass in range(8):
+        ev = eval_full(cur_n, cur_e)
+        if ev is None:
+            break
+        G, cur_km, _, _, _ = ev
+        bridges = set((min(u, v), max(u, v)) for u, v in nx.bridges(G))
+        hubs = {u for u in G if G.degree(u) != 2 or u < n_peaks}
+        seen_e = set()
+        chains = []
+        for h in sorted(hubs):
+            for nb in sorted(G[h]):
+                ek = (min(h, nb), max(h, nb))
+                if ek in seen_e or ek in bridges:
+                    continue
+                path = [h, nb]
+                seen_e.add(ek)
+                prev, cur = h, nb
+                while cur not in hubs:
+                    nbs = [x for x in G[cur] if x != prev]
+                    if not nbs:
+                        break
+                    nxt = nbs[0]
+                    seen_e.add((min(cur, nxt), max(cur, nxt)))
+                    path.append(nxt)
+                    prev, cur = cur, nxt
+                ckm = sum(G[path[k]][path[k + 1]]["km"] for k in range(len(path) - 1))
+                if ckm >= 1.2:
+                    chains.append((ckm, path))
+        chains.sort(key=lambda x: x[0], reverse=True)
+        accepted = False
+        for ckm, path in chains:
+            m = len(path) - 1
+            cands = [(ckm, 0, m)]
+            if m >= 2:
+                for a in range(m):
+                    for b in range(a + 1, m + 1):
+                        if (a, b) != (0, m):
+                            skm = sum(G[path[k]][path[k + 1]]["km"] for k in range(a, b))
+                            if skm >= 1.2:
+                                cands.append((skm, a, b))
+                cands.sort(key=lambda x: x[0], reverse=True)
+            for skm, a, b in cands[:6]:
+                rem_set = {(min(path[k], path[k + 1]), max(path[k], path[k + 1])) for k in range(a, b)}
+                cand_e = [(u, v) for u, v in cur_e if (min(u, v), max(u, v)) not in rem_set]
+                Gt = nx.Graph()
+                for i in range(len(cur_n)):
+                    Gt.add_node(i, xy=(float(cur_n[i][0]), float(cur_n[i][1])))
+                for u, v in cand_e:
+                    Gt.add_edge(u, v, km=math.hypot(cur_n[v][0] - cur_n[u][0], cur_n[v][1] - cur_n[u][1]))
+                comp0 = nx.node_connected_component(Gt, 0)
+                if any(p_i not in comp0 for p_i in range(n_peaks)):
+                    continue
+                Gt = Gt.subgraph(comp0).copy()
+                dm_t = all_pairs_peak_dist(Gt, n_peaks)
+                if float((dm_t[iu, ju] / D_peaks[iu, ju]).mean()) > md_lim + 1e-8:
+                    continue
+                (rg_n, rg_e), rg_near = strip_and_regrow(cur_n, cand_e, t_near, max_add_km=skm - 0.35)
+                if rg_near < t_near - 1e-8:
+                    continue
+                ev_rg = eval_full(rg_n, rg_e)
+                if ev_rg is not None:
+                    _, n_km, n_near, n_det, n_bkm = ev_rg
+                    if n_km < cur_km - 0.30 and n_near >= t_near - 1e-8 and n_det <= md_lim + 1e-8 and n_bkm <= bs_lim * n_km + 1e-8:
+                        cur_n, cur_e = rg_n, rg_e
+                        accepted = True
+                        break
+            if accepted:
+                break
+        if not accepted:
+            break
+    return cur_n, cur_e
+
+
 def solve(city):
     peaks = city["peaks"]
     people = city["people"]
@@ -5490,6 +5846,14 @@ def solve(city):
         c15_nodes, c15_edges, c16_nodes, c16_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget, alt_cand=alt
     )
     best_nodes, best_edges = _keep_comp0(best_nodes, best_edges, n_peaks)
+    v25_nodes, v25_edges = ear_neck_and_cut_regrow_v25(
+        best_nodes, best_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
+    )
+    if v25_edges != best_edges or v25_nodes != best_nodes:
+        best_nodes, best_edges = post_polish_v17(
+            v25_nodes, v25_edges, v25_nodes, v25_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget, alt_cand=None
+        )
+        best_nodes, best_edges = _keep_comp0(best_nodes, best_edges, n_peaks)
     return {
         "nodes": [[round(float(x), 4), round(float(y), 4)] for x, y in best_nodes],
         "links": [[int(a), int(b)] for a, b in best_edges],
