@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Beat the slime mould — V13 Clean-Room Solver:
+"""Beat the slime mould — V15 Clean-Room Solver (Multi-Trajectory SA + 2-Node Parallel Corridor Slide + Crossing Planarization + Cold Fine-Polish + Exact Leaf/Elbow Retraction):
 Multi-Backbone (TSP / ESMT / 2-ECSS MILP) + 2-EC Cycle-Detachment Perpendicular Spurs
 + Column-Generation 20-Heading Lattice MILP Branch Set-Cover + Dogleg/Joint-Weiszfeld Polish.
 
@@ -2619,34 +2619,76 @@ def full_network_relax_and_recover(nodes, edges, n_peaks, peaks_xy, people, targ
     return nodes, edges
 
 
-def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near, max_detour, bridge_share_budget,
-                   steps=110000, seed=7, t_hot=0.22, t_cold=0.012):
-    """Joint, off-grid refinement of the WHOLE network (backbone + corridors + spurs together).
+def planarize_net(net_nodes, net_edges, n_peaks):
+    """Split any strictly interior edge-edge crossings into shared Steiner junction nodes, keeping peaks 0..n_peaks-1 exact."""
+    pts = [[float(p[0]), float(p[1])] for p in net_nodes]
+    edges = [(min(int(a), int(b)), max(int(a), int(b))) for a, b in net_edges if a != b]
+    edges = sorted(set(edges))
+    for _pass in range(3):
+        splits = {}
+        m = len(edges)
+        for i in range(m):
+            a, b = edges[i]
+            ax, ay = pts[a]
+            bx, by = pts[b]
+            abx, aby = bx - ax, by - ay
+            minx1, maxx1 = (ax, bx) if ax <= bx else (bx, ax)
+            miny1, maxy1 = (ay, by) if ay <= by else (by, ay)
+            for j in range(i + 1, m):
+                c, d = edges[j]
+                if a == c or a == d or b == c or b == d:
+                    continue
+                cx, cy = pts[c]
+                dx, dy = pts[d]
+                if max(cx, dx) < minx1 - 1e-9 or min(cx, dx) > maxx1 + 1e-9:
+                    continue
+                if max(cy, dy) < miny1 - 1e-9 or min(cy, dy) > maxy1 + 1e-9:
+                    continue
+                cdx, cdy = dx - cx, dy - cy
+                denom = abx * cdy - aby * cdx
+                if abs(denom) < 1e-9:
+                    continue
+                acx, acy = cx - ax, cy - ay
+                t = (acx * cdy - acy * cdx) / denom
+                u = (acx * aby - acy * abx) / denom
+                if 0.02 < t < 0.98 and 0.02 < u < 0.98:
+                    ix, iy = ax + t * abx, ay + t * aby
+                    nid = len(pts)
+                    pts.append([ix, iy])
+                    splits.setdefault(i, []).append((t, nid))
+                    splits.setdefault(j, []).append((u, nid))
+        if not splits:
+            break
+        new_edges = set()
+        for idx, (a, b) in enumerate(edges):
+            if idx not in splits:
+                new_edges.add((a, b))
+            else:
+                seq = [a] + [nid for _, nid in sorted(splits[idx])] + [b]
+                for u, v in zip(seq, seq[1:]):
+                    if u != v:
+                        new_edges.add((min(u, v), max(u, v)))
+        edges = sorted(new_edges)
+    return pts, edges
 
-    Deterministic simulated annealing (fixed seed, fixed step count, no clock) on
-        track_km + price * max(0, target_near - people_near)
-    under HARD limits on mean detour and on the share of peak-stranding bridges. Moves: shift any
-    non-peak node, bend / straighten, grow / drop / re-hang a spur at any angle, split a fork into a
-    Steiner point, merge neighbours, delete / re-route / cut open a loop edge. Only a state that meets
-    every target is ever returned; if none is shorter than the input, the input comes back untouched.
-    """
+
+def anneal_v15(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near, max_detour, bridge_share_budget,
+               steps=135000, seed=7, t_hot=0.22, t_cold=0.010, exact_retract=True):
     rng = random.Random(seed)
-    rnd, gauss, hypot = rng.random, rng.gauss, math.hypot
-    people = np.asarray(people, dtype=float)
-    cx, cy = people[:, 0].tolist(), people[:, 1].tolist()
-    tot = float(people[:, 2].sum())
-    w = (people[:, 2] / tot).tolist()
+    rnd, gauss = rng.random, rng.gauss
+    people_arr = np.asarray(people, dtype=float)
+    cx, cy = people_arr[:, 0].tolist(), people_arr[:, 1].tolist()
+    tot = float(people_arr[:, 2].sum())
+    w = (people_arr[:, 2] / tot).tolist()
     ncell = len(w)
-    R = 0.9985                      # the judge samples track every <= 0.1 km, so 0.9985 km is always inside 1 km
+    R = 0.9985
     R2 = R * R
     OFF, NB = 32, 64
     grid = [[[] for _ in range(NB)] for _ in range(NB)]
     for i in range(ncell):
         grid[int(cy[i] + OFF)][int(cx[i] + OFF)].append((cx[i], cy[i], i))
 
-    def seg(u, v):
-        """(length, cells within R) of the straight track u-v."""
-        ax, ay, bx, by = X[u], Y[u], X[v], Y[v]
+    def seg_xy(ax, ay, bx, by):
         if ay > by:
             ax, ay, bx, by = bx, by, ax, ay
         dx, dy = bx - ax, by - ay
@@ -2677,6 +2719,9 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                         out.append(i)
         return math.sqrt(l2), out
 
+    def seg(u, v):
+        return seg_xy(X[u], Y[u], X[v], Y[v])
+
     X = [float(p[0]) for p in net_nodes]
     Y = [float(p[1]) for p in net_nodes]
     for i in range(n_peaks):
@@ -2695,7 +2740,7 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
     iu, ju = np.triu_indices(n_peaks, 1)
     Dinv = 1.0 / cdist(P, P)[iu, ju]
     mean_inv = float(Dinv.mean())
-    sure = [0.0, 0.0]               # proven upper bounds: mean detour, bridge km
+    sure = [0.0, 0.0]
     nodes, edges, leaves, core, free = [], [], [], set(), []
 
     def refresh():
@@ -2716,8 +2761,7 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
         core = {u for u in range(len(X)) if (u < n_peaks or deg[u] > 0) and u not in gone}
 
     def feasible():
-        """Hard limits on the peak-to-peak part: connected, bridge share, mean detour."""
-        order, parent, low, disc, below = [], {0: -1}, {}, {0: 0}, {}
+        parent, low, disc, below = {0: -1}, {}, {0: 0}, {}
         stack = [(0, iter(adj[0]))]
         low[0], below[0], k, bkm = 0, 1, 1, 0.0
         while stack:
@@ -2743,7 +2787,6 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                         bkm += adj[p][u][0]
         if below[0] < n_peaks or bkm > bridge_share_budget * length:
             return False
-        # keep only what can lie on a peak-to-peak path: strip dangling trees, melt plain chains
         g = {u: {v: e[0] for v, e in adj[u].items()} for u in disc}
         todo = [u for u in g if u >= n_peaks and len(g[u]) < 3]
         while todo:
@@ -2775,7 +2818,6 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
         return True
 
     def still_feasible(old, new):
-        """A shift adds at most `up` km to any path, so most small shifts pass on a bound alone."""
         up = sum(max(0.0, b[2][0] - a[2][0]) for a, b in zip(old, new))
         det, bkm = sure[0] + up * mean_inv, sure[1] + up
         if det <= max_detour and bkm <= bridge_share_budget * length:
@@ -2783,10 +2825,10 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
             return True
         return feasible()
 
-    price = 700.0
+    price = 750.0
 
-    def trial(rem, add, T, check, moved=None):
-        """Swap the edges `rem` for `add`; keep it only if annealing and the hard limits agree."""
+    def trial(rem, add, T, check, moved=None, hard_near=False):
+        """moved can be a list of (u, nx_, ny_) tuples or a single (u, nx_, ny_) tuple."""
         nonlocal near, length
         old, new, old_near, old_len = [], [], near, length
         for u, v in rem:
@@ -2798,10 +2840,12 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                 cnt[i] -= 1
                 if not cnt[i]:
                     near -= w[i]
-        if moved:
-            u, nx_, ny_ = moved
-            ox, oy = X[u], Y[u]
-            X[u], Y[u] = nx_, ny_
+        saved_xy = []
+        if moved is not None:
+            mv_list = [moved] if isinstance(moved[0], int) else moved
+            for u, nx_, ny_ in mv_list:
+                saved_xy.append((u, X[u], Y[u]))
+                X[u], Y[u] = nx_, ny_
         good = True
         for u, v in add:
             if u == v or v in adj[u]:
@@ -2816,9 +2860,12 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                     near += w[i]
                 cnt[i] += 1
         if good:
-            dE = (length - old_len) + price * (max(0.0, target_near - near) - max(0.0, target_near - old_near))
-            good = (dE <= 0.0 or rnd() < math.exp(-dE / T)) and (
-                not check or (still_feasible(old, new) if moved else feasible()))
+            if hard_near and near < target_near + 1e-7:
+                good = False
+            else:
+                dE = (length - old_len) + price * (max(0.0, target_near - near) - max(0.0, target_near - old_near))
+                good = (dE <= 0.0 or (T > 0.0 and rnd() < math.exp(-dE / T))) and (
+                    not check or (still_feasible(old, new) if (moved is not None and len(old) == len(new)) else feasible()))
         if good:
             return True
         for u, v, e in new:
@@ -2826,8 +2873,8 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
             del adj[v][u]
             for i in e[1]:
                 cnt[i] -= 1
-        if moved:
-            X[moved[0]], Y[moved[0]] = ox, oy
+        for u, ox, oy in saved_xy:
+            X[u], Y[u] = ox, oy
         for u, v, e in old:
             adj[u][v] = adj[v][u] = e
             for i in e[1]:
@@ -2844,7 +2891,6 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
         return len(X) - 1
 
     def nearest(x, y, skip, second=False):
-        """Closest point of the network to (x, y), ignoring edges that touch `skip`."""
         best, bd, prev, pd = None, 1e18, None, 1e18
         for u, v in edges:
             if u == skip or v == skip:
@@ -2865,7 +2911,6 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
         return best, math.sqrt(bd)
 
     def hook(at, rem, add, tip):
-        """Join `tip` to the network point `at`, splitting its edge when needed. Returns the split node or None."""
         u, v, t, qx, qy = at
         L = adj[u][v][0]
         if t * L < 0.12:
@@ -2885,7 +2930,6 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                 free.append(u)
 
     refresh()
-    # never ask for less than the targets, unless the input itself already sits a hair past one of them
     wanted = (max_detour, bridge_share_budget)
     max_detour, bridge_share_budget = 1e9, 1.0
     if not feasible():
@@ -2894,25 +2938,51 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
     bridge_share_budget = max(wanted[1], sure[1] / length + 1e-9)
     target_near = min(target_near, near)
     start_len = length
-    best_len, best = length if near >= target_near else 1e18, None
+    best_len, best = length if near >= target_near else 1e18, (X[:], Y[:], edges[:]) if near >= target_near else None
     cool = math.log(t_cold / t_hot)
     lim = 30.0
     for step in range(steps):
+        if not nodes:
+            break
         f = step / steps
         T = t_hot * math.exp(cool * f)
-        sig = 0.55 * (1.0 - f) + 0.05
+        sig = 0.55 * (1.0 - f) + 0.04
         z = rnd()
         topo = False
-        if z < 0.62:                                            # shift one node
+        if z < 0.54:                                            # shift one node (Gaussian or toward centroid/chord)
             u = nodes[int(rnd() * len(nodes))]
-            if u in core and rnd() < 0.55:
+            if u in core and rnd() < 0.50:
                 continue
-            s = sig * (0.25 if rnd() < 0.4 else 1.0)
-            x, y = X[u] + gauss(0, s), Y[u] + gauss(0, s)
+            if rnd() < 0.22 and len(adj[u]) >= 2:
+                mx = sum(X[v] for v in adj[u]) / len(adj[u])
+                my = sum(Y[v] for v in adj[u]) / len(adj[u])
+                lam = 0.15 + 0.85 * rnd()
+                x, y = X[u] + lam * (mx - X[u]), Y[u] + lam * (my - Y[u])
+            else:
+                s = sig * (0.22 if rnd() < 0.42 else 1.0)
+                x, y = X[u] + gauss(0, s), Y[u] + gauss(0, s)
             if abs(x) > lim or abs(y) > lim:
                 continue
             nb = [(u, v) for v in adj[u]]
             trial(nb, nb, T, u in core, (u, x, y))
+        elif z < 0.63:                                          # NEW: parallel 2-node segment translation!
+            u, v = edges[int(rnd() * len(edges))]
+            if u < n_peaks or v < n_peaks:
+                continue
+            s = sig * 0.65
+            dx_, dy_ = gauss(0, s), gauss(0, s)
+            ux, uy, vx, vy = X[u] + dx_, Y[u] + dy_, X[v] + dx_, Y[v] + dy_
+            if abs(ux) > lim or abs(uy) > lim or abs(vx) > lim or abs(vy) > lim:
+                continue
+            star = []
+            seen_e = set()
+            for a in (u, v):
+                for b in adj[a]:
+                    e_pair = (a, b) if a < b else (b, a)
+                    if e_pair not in seen_e:
+                        seen_e.add(e_pair)
+                        star.append(e_pair)
+            trial(star, star, T, (u in core or v in core), [(u, ux, uy), (v, vx, vy)])
         elif z < 0.72:                                          # grow a spur towards uncovered people
             i = int(rnd() * ncell)
             for _ in range(7):
@@ -2922,6 +2992,8 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
             if cnt[i]:
                 continue
             at, d = nearest(cx[i], cy[i], -1)
+            if at is None:
+                continue
             k = max(0.05, d - 0.99 * rnd()) / max(d, 1e-9)
             x, y = at[3] + (cx[i] - at[3]) * k, at[4] + (cy[i] - at[4]) * k
             if abs(x) > lim or abs(y) > lim:
@@ -2943,7 +3015,7 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                 if at is None or (b in at[:2] and at[2] in (0.0, 1.0)):
                     continue
                 s = hook(at, rem, add, u)
-            if b >= n_peaks and len(adj[b]) == 3 and len(rem) == 1:     # close the gap the spur leaves behind
+            if b >= n_peaks and len(adj[b]) == 3 and len(rem) == 1:
                 p, q = [v for v in adj[b] if v != u]
                 if q not in adj[p] and not any(b in e for e in add):
                     rem += [(b, p), (b, q)]
@@ -3007,22 +3079,102 @@ def anneal_network(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near,
                 add = [(u, s)]
             elif y2 < 0.9:
                 at, d = nearest(X[u], Y[u], u, rnd() < 0.5)
-                if at is None or d > 1.3 * adj[u][v][0] or (at[0] == v or at[1] == v) and at[2] in (0.0, 1.0):
+                if at is None or d > 1.3 * adj[u][v][0] or ((at[0] == v or at[1] == v) and at[2] in (0.0, 1.0)):
                     continue
                 s = hook(at, rem, add, u)
             topo = trial(rem, add, T, True)
             reap(s, u, v)
         if topo:
             refresh()
-        if f > 0.4 and near >= target_near + 1e-7 and length < best_len - 0.03:
+        if f > 0.35 and near >= target_near + 1e-7 and length < best_len - 0.02:
             best_len = length
             best = (X[:], Y[:], edges[:])
-    if best is None or best_len >= start_len - 0.05:
+
+    if best is None:
         return net_nodes, net_edges
+
+    # Restore best state for deterministic zero-temperature exact retraction & elbow tightening
     bx, by, be = best
+    if exact_retract:
+        X = bx[:]
+        Y = by[:]
+        adj = [dict() for _ in X]
+        cnt = [0] * ncell
+        for u, v in be:
+            if u != v and v not in adj[u]:
+                e = seg(u, v)
+                adj[u][v] = adj[v][u] = e
+                for i in e[1]:
+                    cnt[i] += 1
+        near = sum(w[i] for i in range(ncell) if cnt[i])
+        length = sum(e[0] for u in range(len(X)) for v, e in adj[u].items() if u < v)
+        feasible()
+        refresh()
+        # 1. Exact binary-search retraction of every degree-1 leaf + whole leaf drop if redundant
+        for _ in range(2):
+            refresh()
+            for u in list(leaves):
+                if len(adj[u]) != 1:
+                    continue
+                b = next(iter(adj[u]))
+                rem, add = [(b, u)], []
+                if b >= n_peaks and len(adj[b]) == 3:
+                    p, q = [v for v in adj[b] if v != u]
+                    if q not in adj[p]:
+                        rem += [(b, p), (b, q)]
+                        add.append((p, q))
+                if trial(rem, add, 0.0, b in core, hard_near=True):
+                    continue
+                ux0, uy0, bx0, by0 = X[u], Y[u], X[b], Y[b]
+                lo, hi = 0.02, 1.0
+                for _bs in range(10):
+                    mid = 0.5 * (lo + hi)
+                    mx, my = bx0 + mid * (ux0 - bx0), by0 + mid * (uy0 - by0)
+                    if trial([(b, u)], [(b, u)], 0.0, False, (u, mx, my), hard_near=True):
+                        hi = mid
+                    else:
+                        lo = mid
+            # 2. Coordinate-descent tightening of non-peak internal nodes toward neighbor centroid
+            refresh()
+            for u in list(nodes):
+                if len(adj[u]) < 2:
+                    continue
+                mx = sum(X[v] for v in adj[u]) / len(adj[u])
+                my = sum(Y[v] for v in adj[u]) / len(adj[u])
+                ux0, uy0 = X[u], Y[u]
+                nb = [(u, v) for v in adj[u]]
+                for lam in (0.5, 0.25, 0.12, 0.05):
+                    nx_, ny_ = ux0 + lam * (mx - ux0), uy0 + lam * (my - uy0)
+                    if trial(nb, nb, 0.0, u in core, (u, nx_, ny_), hard_near=True):
+                        break
+        refresh()
+        if near >= target_near + 1e-7 and length < best_len:
+            best_len = length
+            bx, by, be = X[:], Y[:], edges[:]
+
+    if best_len >= start_len - 0.02:
+        return net_nodes, net_edges
     keep = sorted(set(range(n_peaks)) | {u for e in be for u in e})
     remap = {u: i for i, u in enumerate(keep)}
     return [[bx[u], by[u]] for u in keep], [(remap[u], remap[v]) for u, v in be]
+
+
+def polish_v15(raw_nodes, raw_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget):
+    cands = []
+    for sd in (7, 37):
+        n1, e1 = anneal_v15(raw_nodes, raw_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget,
+                            steps=115000, seed=sd, t_hot=0.22, t_cold=0.010, exact_retract=False)
+        n1, e1 = planarize_net(n1, e1, n_peaks)
+        km1 = sum(math.hypot(n1[b][0] - n1[a][0], n1[b][1] - n1[a][1]) for a, b in e1)
+        cands.append((km1, sd, n1, e1))
+    cands.sort(key=lambda x: x[0])
+    _, best_sd, n_best, e_best = cands[0]
+    # Cold fine-polish pass + exact deterministic retraction
+    n_fin, e_fin = anneal_v15(n_best, e_best, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget,
+                              steps=55000, seed=best_sd + 1000, t_hot=0.065, t_cold=0.003, exact_retract=True)
+    n_fin, e_fin = planarize_net(n_fin, e_fin, n_peaks)
+    return [[round(float(x), 4), round(float(y), 4)] for x, y in n_fin], e_fin
+
 
 
 def solve(city):
@@ -3051,7 +3203,7 @@ def solve(city):
     )
 
     best_nodes = [[round(float(x), 4), round(float(y), 4)] for x, y in best_nodes]
-    best_nodes, best_edges = anneal_network(
+    best_nodes, best_edges = polish_v15(
         best_nodes, best_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
     )
     return {
