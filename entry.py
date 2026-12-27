@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Beat the slime mould — V15 Clean-Room Solver (Multi-Trajectory SA + 2-Node Parallel Corridor Slide + Crossing Planarization + Cold Fine-Polish + Exact Leaf/Elbow Retraction):
+"""Beat the slime mould — V16 Clean-Room Solver (Multi-Trajectory SA + 2-Node Parallel Corridor Slide + Crossing Planarization + Cold Fine-Polish + Exact Leaf/Elbow Retraction):
 Multi-Backbone (TSP / ESMT / 2-ECSS MILP) + 2-EC Cycle-Detachment Perpendicular Spurs
 + Column-Generation 20-Heading Lattice MILP Branch Set-Cover + Dogleg/Joint-Weiszfeld Polish.
 
@@ -3177,6 +3177,595 @@ def polish_v15(raw_nodes, raw_edges, n_peaks, peaks, people, target_near, target
 
 
 
+def post_polish_v16(net_nodes, net_edges, n_peaks, peaks_xy, people, target_near, max_detour, bridge_share_budget):
+    people_arr = np.asarray(people, dtype=float)
+    cx, cy = people_arr[:, 0].tolist(), people_arr[:, 1].tolist()
+    tot = float(people_arr[:, 2].sum())
+    w = (people_arr[:, 2] / tot).tolist()
+    ncell = len(w)
+    R = 0.9985
+    R2 = R * R
+    OFF, NB = 32, 64
+    grid = [[[] for _ in range(NB)] for _ in range(NB)]
+    for i in range(ncell):
+        grid[int(cy[i] + OFF)][int(cx[i] + OFF)].append((cx[i], cy[i], i))
+
+    def seg_xy(ax, ay, bx, by):
+        if ay > by:
+            ax, ay, bx, by = bx, by, ax, ay
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-12:
+            l2 = 1e-12
+        out = []
+        for iy in range(max(0, int(ay - R + OFF)), min(NB - 1, int(by + R + OFF)) + 1):
+            if dy > 1e-9:
+                t0, t1 = (iy - OFF - R - ay) / dy, (iy - OFF + 1 + R - ay) / dy
+                t0 = 0.0 if t0 < 0.0 else (1.0 if t0 > 1.0 else t0)
+                t1 = 0.0 if t1 < 0.0 else (1.0 if t1 > 1.0 else t1)
+                xa, xb = ax + dx * t0, ax + dx * t1
+            else:
+                xa, xb = ax, bx
+            if xa > xb:
+                xa, xb = xb, xa
+            for cell in grid[iy][max(0, int(xa - R + OFF)):int(xb + R + OFF) + 1]:
+                for qx, qy, i in cell:
+                    ex, ey = qx - ax, qy - ay
+                    t = (ex * dx + ey * dy) / l2
+                    if t > 0.0:
+                        if t > 1.0:
+                            t = 1.0
+                        ex -= t * dx
+                        ey -= t * dy
+                    if ex * ex + ey * ey <= R2:
+                        out.append(i)
+        return math.sqrt(l2), out
+
+    P = np.asarray(peaks_xy, dtype=float)
+    iu, ju = np.triu_indices(n_peaks, 1)
+    Dinv = 1.0 / cdist(P, P)[iu, ju]
+    mean_inv = float(Dinv.mean())
+    lim = 30.0
+
+    def run_pass(in_nodes, in_edges, seed, sa_steps, t_hot=0.085):
+        rng = random.Random(seed)
+        rnd, gauss = rng.random, rng.gauss
+        X = [float(p[0]) for p in in_nodes]
+        Y = [float(p[1]) for p in in_nodes]
+        for i in range(n_peaks):
+            X[i], Y[i] = float(peaks_xy[i][0]), float(peaks_xy[i][1])
+        adj = [dict() for _ in X]
+        cnt = [0] * ncell
+
+        def seg(u, v):
+            return seg_xy(X[u], Y[u], X[v], Y[v])
+
+        for u, v in in_edges:
+            if u != v and v not in adj[u]:
+                e = seg(u, v)
+                adj[u][v] = adj[v][u] = e
+                for i in e[1]:
+                    cnt[i] += 1
+        near = sum(w[i] for i in range(ncell) if cnt[i])
+        length = sum(e[0] for u in range(len(X)) for v, e in adj[u].items() if u < v)
+        sure = [0.0, 0.0]
+        nodes, edges, leaves, core, free = [], [], [], set(), []
+
+        def refresh():
+            nonlocal nodes, edges, leaves, core
+            deg = [len(a) for a in adj]
+            nodes = [u for u in range(n_peaks, len(X)) if deg[u]]
+            edges = [(u, v) for u in range(len(X)) for v in adj[u] if u < v]
+            leaves = [u for u in nodes if deg[u] == 1]
+            gone, stack = set(), leaves[:]
+            while stack:
+                u = stack.pop()
+                gone.add(u)
+                for v in adj[u]:
+                    if v not in gone:
+                        deg[v] -= 1
+                        if deg[v] == 1 and v >= n_peaks:
+                            stack.append(v)
+            core = {u for u in range(len(X)) if (u < n_peaks or deg[u] > 0) and u not in gone}
+
+        md_lim, bs_lim = max_detour, bridge_share_budget
+
+        def feasible():
+            parent, low, disc, below = {0: -1}, {}, {0: 0}, {}
+            stack = [(0, iter(adj[0]))]
+            low[0], below[0], k, bkm = 0, 1, 1, 0.0
+            while stack:
+                u, it = stack[-1]
+                for v in it:
+                    if v not in disc:
+                        disc[v] = low[v] = k
+                        k += 1
+                        parent[v] = u
+                        below[v] = 1 if v < n_peaks else 0
+                        stack.append((v, iter(adj[v])))
+                        break
+                    if v != parent[u] and disc[v] < low[u]:
+                        low[u] = disc[v]
+                else:
+                    stack.pop()
+                    p = parent[u]
+                    if p >= 0:
+                        if low[u] < low[p]:
+                            low[p] = low[u]
+                        below[p] += below[u]
+                        if low[u] > disc[p] and 0 < below[u] < n_peaks:
+                            bkm += adj[p][u][0]
+            if below[0] < n_peaks or bkm > bs_lim * length:
+                return False
+            g = {u: {v: e[0] for v, e in adj[u].items()} for u in disc}
+            todo = [u for u in g if u >= n_peaks and len(g[u]) < 3]
+            while todo:
+                u = todo.pop()
+                nb = g.get(u)
+                if nb is None or len(nb) > 2:
+                    continue
+                del g[u]
+                for v in nb:
+                    del g[v][u]
+                if len(nb) == 2:
+                    (p, a), (q, b) = nb.items()
+                    if a + b < g[p].get(q, 1e18):
+                        g[p][q] = g[q][p] = a + b
+                for v in nb:
+                    if v >= n_peaks and len(g[v]) < 3:
+                        todo.append(v)
+            idx = {u: i for i, u in enumerate(sorted(g))}
+            r, c, d = [], [], []
+            for u in idx:
+                for v, e in g[u].items():
+                    r.append(idx[u]); c.append(idx[v]); d.append(e)
+            M = csr_matrix((d, (r, c)), shape=(len(idx), len(idx)))
+            dm = _sp_dijkstra(M, directed=True, indices=range(n_peaks))[:, :n_peaks]
+            det = float((dm[iu, ju] * Dinv).mean())
+            if det > md_lim:
+                return False
+            sure[0], sure[1] = det, bkm
+            return True
+
+        def still_feasible(old, new):
+            up = sum(max(0.0, b[2][0] - a[2][0]) for a, b in zip(old, new))
+            det, bkm = sure[0] + up * mean_inv, sure[1] + up
+            if det <= md_lim and bkm <= bs_lim * length:
+                sure[0], sure[1] = det, bkm
+                return True
+            return feasible()
+
+        t_near = min(target_near, near - 1e-8)
+        md_lim, bs_lim = 1e9, 1.0
+        if not feasible():
+            return in_nodes, in_edges
+        md_lim = max(max_detour, sure[0] + 1e-9)
+        bs_lim = max(bridge_share_budget, sure[1] / length + 1e-9)
+        price = 850.0
+
+        def trial(rem, add, T, check, moved=None, hard_near=False):
+            nonlocal near, length
+            old, new, old_near, old_len = [], [], near, length
+            for u, v in rem:
+                e = adj[u].pop(v)
+                del adj[v][u]
+                old.append((u, v, e))
+                length -= e[0]
+                for i in e[1]:
+                    cnt[i] -= 1
+                    if not cnt[i]:
+                        near -= w[i]
+            saved_xy = []
+            if moved is not None:
+                mv_list = [moved] if isinstance(moved[0], int) else moved
+                for u, nx_, ny_ in mv_list:
+                    saved_xy.append((u, X[u], Y[u]))
+                    X[u], Y[u] = nx_, ny_
+            good = True
+            for u, v in add:
+                if u == v or v in adj[u]:
+                    good = False
+                    break
+                e = seg(u, v)
+                adj[u][v] = adj[v][u] = e
+                new.append((u, v, e))
+                length += e[0]
+                for i in e[1]:
+                    if not cnt[i]:
+                        near += w[i]
+                    cnt[i] += 1
+            if good:
+                if hard_near and near < t_near:
+                    good = False
+                else:
+                    dE = (length - old_len) + price * (max(0.0, t_near - near) - max(0.0, t_near - old_near))
+                    good = (dE <= -1e-9 if T == 0.0 else (dE <= 0.0 or rnd() < math.exp(-dE / T))) and (
+                        not check or (still_feasible(old, new) if (moved is not None and len(old) == len(new)) else feasible()))
+            if good:
+                return True
+            for u, v, e in new:
+                del adj[u][v]
+                del adj[v][u]
+                for i in e[1]:
+                    cnt[i] -= 1
+            for u, ox, oy in saved_xy:
+                X[u], Y[u] = ox, oy
+            for u, v, e in old:
+                adj[u][v] = adj[v][u] = e
+                for i in e[1]:
+                    cnt[i] += 1
+            near, length = old_near, old_len
+            return False
+
+        def new_node(x, y):
+            while free:
+                u = free.pop()
+                if u < len(X) and not adj[u]:
+                    X[u], Y[u] = x, y
+                    return u
+            X.append(x); Y.append(y); adj.append({})
+            return len(X) - 1
+
+        def reap(*us):
+            for u in us:
+                if u is not None and n_peaks <= u < len(X) and not adj[u] and u not in free:
+                    free.append(u)
+
+        def nearest(x, y, skip, second=False):
+            best, bd, prev, pd = None, 1e18, None, 1e18
+            for u, v in edges:
+                if u == skip or v == skip:
+                    continue
+                ax, ay = X[u], Y[u]
+                dx, dy = X[v] - ax, Y[v] - ay
+                t = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy + 1e-12)
+                t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                ex, ey = x - ax - t * dx, y - ay - t * dy
+                d = ex * ex + ey * ey
+                if d < bd:
+                    prev, pd = best, bd
+                    best, bd = (u, v, t, ax + t * dx, ay + t * dy), d
+                elif d < pd:
+                    prev, pd = (u, v, t, ax + t * dx, ay + t * dy), d
+            if second and prev is not None:
+                return prev, math.sqrt(pd)
+            return best, math.sqrt(bd)
+
+        def hook(at, rem, add, tip):
+            u, v, t, qx, qy = at
+            L = adj[u][v][0]
+            if t * L < 0.10:
+                add.append((u, tip))
+            elif (1.0 - t) * L < 0.10:
+                add.append((v, tip))
+            else:
+                s = new_node(qx, qy)
+                rem.append((u, v))
+                add += [(u, s), (s, v), (s, tip)]
+                return s
+            return None
+
+        refresh()
+        best_len, best = length, (X[:], Y[:], edges[:])
+
+        # Phase 1: Targeted efficiency-weighted SA
+        if sa_steps > 0:
+            t_cold = 0.002
+            cool = math.log(t_cold / t_hot)
+            for step in range(sa_steps):
+                if not nodes:
+                    break
+                f = step / sa_steps
+                T = t_hot * math.exp(cool * f)
+                sig = 0.34 * (1.0 - f) + 0.02
+                z = rnd()
+                topo = False
+                if z < 0.46:
+                    u = nodes[int(rnd() * len(nodes))]
+                    if u in core and rnd() < 0.40:
+                        continue
+                    r_m = rnd()
+                    if r_m < 0.30 and len(adj[u]) == 3:
+                        sx, sy = X[u], Y[u]
+                        pnb = [(X[v], Y[v]) for v in adj[u]]
+                        for _w in range(8):
+                            ws, wx, wy = 0.0, 0.0, 0.0
+                            for vx, vy in pnb:
+                                dv = max(math.hypot(vx - sx, vy - sy), 1e-4)
+                                iv = 1.0 / dv
+                                ws += iv; wx += iv * vx; wy += iv * vy
+                            sx, sy = wx / ws, wy / ws
+                        lam = 0.2 + 0.8 * rnd()
+                        x, y = X[u] + lam * (sx - X[u]), Y[u] + lam * (sy - Y[u])
+                    elif r_m < 0.44 and len(adj[u]) >= 2:
+                        mx = sum(X[v] for v in adj[u]) / len(adj[u])
+                        my = sum(Y[v] for v in adj[u]) / len(adj[u])
+                        lam = 0.15 + 0.85 * rnd()
+                        x, y = X[u] + lam * (mx - X[u]), Y[u] + lam * (my - Y[u])
+                    else:
+                        s = sig * (0.20 if rnd() < 0.45 else 1.0)
+                        x, y = X[u] + gauss(0, s), Y[u] + gauss(0, s)
+                    if abs(x) > lim or abs(y) > lim:
+                        continue
+                    nb = [(u, v) for v in adj[u]]
+                    trial(nb, nb, T, u in core, (u, x, y))
+                elif z < 0.56:
+                    u, v = edges[int(rnd() * len(edges))]
+                    if u < n_peaks or v < n_peaks:
+                        continue
+                    s = sig * 0.55
+                    dx_, dy_ = gauss(0, s), gauss(0, s)
+                    ux, uy, vx, vy = X[u] + dx_, Y[u] + dy_, X[v] + dx_, Y[v] + dy_
+                    if abs(ux) > lim or abs(uy) > lim or abs(vx) > lim or abs(vy) > lim:
+                        continue
+                    star = list({(a, b) if a < b else (b, a) for a in (u, v) for b in adj[a]})
+                    trial(star, star, T, (u in core or v in core), [(u, ux, uy), (v, vx, vy)])
+                elif z < 0.72:
+                    # DISTANCE-AWARE high-efficiency uncovered cell micro-spur!
+                    best_i, best_at, best_d, best_eff = -1, None, 1e9, -1.0
+                    for _ in range(14):
+                        j = int(rnd() * ncell)
+                        if not cnt[j] and w[j] > 0.0:
+                            at_j, d_j = nearest(cx[j], cy[j], -1)
+                            if at_j is not None and d_j < 3.0:
+                                eff = w[j] / max(0.03, d_j - 0.98)
+                                if eff > best_eff:
+                                    best_eff, best_i, best_at, best_d = eff, j, at_j, d_j
+                    if best_i < 0:
+                        continue
+                    k = max(0.03, best_d - 0.985 + 0.08 * rnd()) / max(best_d, 1e-9)
+                    x, y = best_at[3] + (cx[best_i] - best_at[3]) * k, best_at[4] + (cy[best_i] - best_at[4]) * k
+                    if abs(x) > lim or abs(y) > lim:
+                        continue
+                    tip, rem, add = new_node(x, y), [], []
+                    s = hook(best_at, rem, add, tip)
+                    topo = trial(rem, add, T, False)
+                    if not topo:
+                        reap(tip, s)
+                elif z < 0.84:
+                    if not leaves:
+                        continue
+                    u = leaves[int(rnd() * len(leaves))]
+                    b = next(iter(adj[u]))
+                    rem, add, s = [(b, u)], [], None
+                    chk = False
+                    if rnd() < 0.55:
+                        at, d = nearest(X[u], Y[u], u, rnd() < 0.4)
+                        if at is None or (b in at[:2] and at[2] in (0.0, 1.0)):
+                            continue
+                        s = hook(at, rem, add, u)
+                    if b >= n_peaks and len(adj[b]) == 3 and len(rem) == 1:
+                        p, q = [v for v in adj[b] if v != u]
+                        if q not in adj[p] and not any(b in e for e in add):
+                            rem += [(b, p), (b, q)]
+                            add.append((p, q))
+                    topo = trial(rem, add, T, chk)
+                    reap(u, b, s)
+                elif z < 0.90:
+                    u = nodes[int(rnd() * len(nodes))]
+                    nb = list(adj[u])
+                    if len(nb) == 2:
+                        add = [(nb[0], nb[1])]
+                    elif len(nb) > 2:
+                        v = nb[int(rnd() * len(nb))]
+                        if adj[u][v][0] > 1.4:
+                            continue
+                        add = [(q, v) for q in nb if q != v and q not in adj[v]]
+                    else:
+                        continue
+                    topo = trial([(u, q) for q in nb], add, T, u in core)
+                    reap(u)
+                elif z < 0.96:
+                    u, v = edges[int(rnd() * len(edges))]
+                    if rnd() < 0.5:
+                        u, v = v, u
+                    best_c, q = 0.15, None
+                    for o in adj[u]:
+                        if o != v:
+                            c = ((X[v] - X[u]) * (X[o] - X[u]) + (Y[v] - Y[u]) * (Y[o] - Y[u])) / (adj[u][v][0] * adj[u][o][0] + 1e-12)
+                            if c > best_c:
+                                best_c, q = c, o
+                    if q is None:
+                        continue
+                    k = 0.65 * rnd() + 0.05
+                    x = X[u] + k * (0.5 * (X[v] + X[q]) - X[u])
+                    y = Y[u] + k * (0.5 * (Y[v] + Y[q]) - Y[u])
+                    s = new_node(x, y)
+                    topo = trial([(u, v), (u, q)], [(u, s), (s, v), (s, q)], T, u in core)
+                    reap(s)
+                else:
+                    u, v = edges[int(rnd() * len(edges))]
+                    if u not in core or v not in core:
+                        continue
+                    if rnd() < 0.5:
+                        u, v = v, u
+                    rem, add, s, y2 = [(u, v)], [], None, rnd()
+                    if y2 < 0.4:
+                        k = 0.9 * rnd()
+                        s = new_node(X[u] + k * (X[v] - X[u]), Y[u] + k * (Y[v] - Y[u]))
+                        add = [(u, s)]
+                    elif y2 < 0.9:
+                        at, d = nearest(X[u], Y[u], u, rnd() < 0.5)
+                        if at is None or d > 1.3 * adj[u][v][0] or ((at[0] == v or at[1] == v) and at[2] in (0.0, 1.0)):
+                            continue
+                        s = hook(at, rem, add, u)
+                    topo = trial(rem, add, T, True)
+                    reap(s, u, v)
+                if topo:
+                    refresh()
+                if near >= t_near and length < best_len - 0.005:
+                    best_len = length
+                    best = (X[:], Y[:], edges[:])
+
+        # Restore best SA state cleanly
+        bx, by, be = best
+        X, Y = bx[:], by[:]
+        free.clear()
+        adj = [dict() for _ in X]
+        cnt = [0] * ncell
+        for u, v in be:
+            if u != v and v not in adj[u]:
+                e = seg(u, v)
+                adj[u][v] = adj[v][u] = e
+                for i in e[1]:
+                    cnt[i] += 1
+        near = sum(w[i] for i in range(ncell) if cnt[i])
+        length = sum(e[0] for u in range(len(X)) for v, e in adj[u].items() if u < v)
+        feasible()
+        refresh()
+
+        # Phase 2: Fast deterministic T=0 structural & continuous polish
+        ang9 = (0.0, 0.07, -0.07, 0.16, -0.16, 0.28, -0.28, 0.42, -0.42)
+        for _p in range(2):
+            refresh()
+            for u in [q for q in range(len(X)) if len(adj[q]) >= 2]:
+                nb_u = list(adj[u])
+                if len(nb_u) < 2:
+                    continue
+                ux0, uy0 = X[u], Y[u]
+                best_pair, best_gain, best_pt = None, 0.012, None
+                for ia in range(len(nb_u)):
+                    a = nb_u[ia]
+                    if a not in adj[u] or adj[u][a][0] < 0.25:
+                        continue
+                    la = adj[u][a][0]; ax0, ay0 = X[a], Y[a]
+                    for ib in range(ia + 1, len(nb_u)):
+                        b = nb_u[ib]
+                        if b not in adj[u] or adj[u][b][0] < 0.25:
+                            continue
+                        lb = adj[u][b][0]; bx0_, by0_ = X[b], Y[b]
+                        cos_ab = ((ax0 - ux0) * (bx0_ - ux0) + (ay0 - uy0) * (by0_ - uy0)) / (la * lb + 1e-12)
+                        if cos_ab < -0.28:
+                            continue
+                        sx, sy = (ux0 + ax0 + bx0_) / 3.0, (uy0 + ay0 + by0_) / 3.0
+                        for _w in range(14):
+                            du = max(math.hypot(ux0 - sx, uy0 - sy), 1e-5)
+                            da = max(math.hypot(ax0 - sx, ay0 - sy), 1e-5)
+                            db = max(math.hypot(bx0_ - sx, by0_ - sy), 1e-5)
+                            wu, wa, wb = 1.0 / du, 1.0 / da, 1.0 / db
+                            ws = wu + wa + wb
+                            sx, sy = (wu * ux0 + wa * ax0 + wb * bx0_) / ws, (wu * uy0 + wa * ay0 + wb * by0_) / ws
+                        gain = (la + lb) - (math.hypot(ux0 - sx, uy0 - sy) + math.hypot(ax0 - sx, ay0 - sy) + math.hypot(bx0_ - sx, by0_ - sy))
+                        if gain > best_gain:
+                            best_gain, best_pair, best_pt = gain, (a, b), (sx, sy)
+                if best_pair is not None:
+                    a, b = best_pair; sx, sy = best_pt
+                    for alpha in (1.0, 0.70, 0.42, 0.22):
+                        zx, zy = ux0 + alpha * (sx - ux0), uy0 + alpha * (sy - uy0)
+                        if min(math.hypot(zx - X[q], zy - Y[q]) for q in (u, a, b)) < 0.03:
+                            continue
+                        sn = new_node(zx, zy)
+                        if trial([(u, a), (u, b)], [(u, sn), (sn, a), (sn, b)], 0.0, True, hard_near=True):
+                            refresh()
+                            break
+                        reap(sn)
+
+            refresh()
+            for u in list(nodes):
+                if len(adj[u]) == 2:
+                    p, q = tuple(adj[u])
+                    if q not in adj[p] and trial([(u, p), (u, q)], [(p, q)], 0.0, u in core, hard_near=True):
+                        reap(u); refresh()
+            for u, v in sorted(edges, key=lambda e: adj[e[0]][e[1]][0], reverse=True):
+                if v in adj[u] and trial([(u, v)], [], 0.0, True, hard_near=True):
+                    refresh()
+
+            refresh()
+            for u in list(nodes):
+                if len(adj[u]) < 2:
+                    continue
+                in_c = u in core
+                nb = [(u, v) for v in adj[u]]
+                ux0, uy0 = X[u], Y[u]
+                if len(adj[u]) >= 3:
+                    sx, sy = ux0, uy0
+                    pnb = [(X[v], Y[v]) for v in adj[u]]
+                    for _w in range(12):
+                        ws, wx, wy = 0.0, 0.0, 0.0
+                        for vx, vy in pnb:
+                            dv = max(math.hypot(vx - sx, vy - sy), 1e-5)
+                            iv = 1.0 / dv
+                            ws += iv; wx += iv * vx; wy += iv * vy
+                        sx, sy = wx / ws, wy / ws
+                    for lam in (1.0, 0.60, 0.30, 0.12):
+                        nx_, ny_ = ux0 + lam * (sx - ux0), uy0 + lam * (sy - uy0)
+                        if abs(nx_) <= lim and abs(ny_) <= lim and trial(nb, nb, 0.0, in_c, (u, nx_, ny_), hard_near=True):
+                            ux0, uy0 = X[u], Y[u]
+                            break
+                gx = sum((X[v] - ux0) / max(adj[u][v][0], 1e-6) for v in adj[u])
+                gy = sum((Y[v] - uy0) / max(adj[u][v][0], 1e-6) for v in adj[u])
+                gn = math.hypot(gx, gy)
+                if gn > 1e-4:
+                    gx /= gn; gy /= gn
+                    for st in (0.20, 0.08, 0.03, 0.01):
+                        nx_, ny_ = ux0 + st * gx, uy0 + st * gy
+                        if abs(nx_) <= lim and abs(ny_) <= lim and trial(nb, nb, 0.0, in_c, (u, nx_, ny_), hard_near=True):
+                            break
+
+            refresh()
+            for u in list(leaves):
+                if len(adj[u]) != 1:
+                    continue
+                b = next(iter(adj[u]))
+                rem, add = [(b, u)], []
+                if b >= n_peaks and len(adj[b]) == 3:
+                    p, q = [v for v in adj[b] if v != u]
+                    if q not in adj[p]:
+                        rem += [(b, p), (b, q)]; add.append((p, q))
+                if trial(rem, add, 0.0, b in core, hard_near=True):
+                    reap(u, b); continue
+                ux0, uy0, bx0, by0 = X[u], Y[u], X[b], Y[b]
+                old_L = math.hypot(ux0 - bx0, uy0 - by0)
+                if old_L < 0.04:
+                    continue
+                base_th = math.atan2(uy0 - by0, ux0 - bx0)
+                lo, hi = 0.02, old_L
+                for _bs in range(10):
+                    mid = 0.5 * (lo + hi)
+                    mx, my = bx0 + math.cos(base_th) * mid, by0 + math.sin(base_th) * mid
+                    if trial([(b, u)], [(b, u)], 0.0, False, (u, mx, my), hard_near=True):
+                        hi = mid
+                    else:
+                        lo = mid
+                cur_L = math.hypot(X[u] - bx0, Y[u] - by0)
+                for dth in ang9[1:]:
+                    th = base_th + dth
+                    test_L = cur_L - 0.012
+                    if test_L < 0.03:
+                        break
+                    tx, ty = bx0 + math.cos(th) * test_L, by0 + math.sin(th) * test_L
+                    if abs(tx) <= lim and abs(ty) <= lim and trial([(b, u)], [(b, u)], 0.0, False, (u, tx, ty), hard_near=True):
+                        lo2, hi2 = 0.02, test_L
+                        for _bs in range(7):
+                            mid2 = 0.5 * (lo2 + hi2)
+                            mx2, my2 = bx0 + math.cos(th) * mid2, by0 + math.sin(th) * mid2
+                            if trial([(b, u)], [(b, u)], 0.0, False, (u, mx2, my2), hard_near=True):
+                                hi2 = mid2
+                            else:
+                                lo2 = mid2
+                        cur_L = math.hypot(X[u] - bx0, Y[u] - by0)
+
+        refresh()
+        keep = sorted(set(range(n_peaks)) | {u for e in edges for u in e})
+        remap = {u: i for i, u in enumerate(keep)}
+        return [[round(X[u], 4), round(Y[u], 4)] for u in keep], [(remap[u], remap[v]) for u, v in edges]
+
+    best_km = sum(math.hypot(net_nodes[b][0] - net_nodes[a][0], net_nodes[b][1] - net_nodes[a][1]) for a, b in net_edges)
+    best_out = (net_nodes, net_edges)
+    for sd, th in ((101, 0.085),):
+        n2, e2 = run_pass(net_nodes, net_edges, sd, 35000, t_hot=th)
+        n2, e2 = planarize_net(n2, e2, n_peaks)
+        n2, e2 = run_pass(n2, e2, sd + 500, 12000, t_hot=0.028)
+        n2, e2 = planarize_net(n2, e2, n_peaks)
+        km2 = sum(math.hypot(n2[b][0] - n2[a][0], n2[b][1] - n2[a][1]) for a, b in e2)
+        if km2 < best_km - 1e-4:
+            best_km = km2
+            best_out = (n2, e2)
+    return best_out
+
+
+
+
 def solve(city):
     peaks = city["peaks"]
     people = city["people"]
@@ -3204,6 +3793,9 @@ def solve(city):
 
     best_nodes = [[round(float(x), 4), round(float(y), 4)] for x, y in best_nodes]
     best_nodes, best_edges = polish_v15(
+        best_nodes, best_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
+    )
+    best_nodes, best_edges = post_polish_v16(
         best_nodes, best_edges, n_peaks, peaks, people, target_near, target_detour, bridge_share_budget
     )
     return {
